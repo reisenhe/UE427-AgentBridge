@@ -17,6 +17,7 @@ from mcp_server.protocol import UE427McpServer, to_mcp_tool_name
 from mcp_server.retention import prune_agent_bridge_root, prune_directory
 from mcp_server.ue_cli import _extract_diagnostics
 from mcp_server.ue_discovery import ProjectContext, read_active_session
+from mcp_server.visual_audit import VISUAL_PRESETS, analyze_frame
 
 
 class OutputGuardTests(unittest.TestCase):
@@ -221,6 +222,65 @@ class RetentionTests(unittest.TestCase):
             self.assertTrue(full["ok"])
             self.assertEqual(list(cap.iterdir()), [])
             self.assertTrue(session.is_file())
+
+
+class VisualAuditTests(unittest.TestCase):
+    def test_analyze_frame_validates_missing_file_and_bad_preset(self) -> None:
+        missing = analyze_frame(Path("nonexistent_frame_12345.jpg"))
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"]["code"], "FILE_NOT_FOUND")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = Path(tmp) / "dummy.jpg"
+            dummy.write_bytes(b"not an image")
+            bad = analyze_frame(dummy, preset="no_such_preset")
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["error"]["code"], "INVALID_PRESET")
+
+    def test_analyze_frame_metrics_plate_and_letterbox_crop(self) -> None:
+        try:
+            import cv2  # type: ignore
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("opencv-python not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Construct a clean mid-key synthetic frame with dark bottom corners, gentle gradient, and tiny pop accent
+            img = np.full((360, 640, 3), (52, 50, 48), dtype=np.uint8)
+            img[:90, :] = (115, 112, 108)  # moderate sky
+            img[120:240, 220:420] = (76, 74, 72)  # brighter center stage
+            img[250:, :160] = (20, 20, 20)  # dark left weapon anchor
+            img[250:, 480:] = (22, 22, 22)  # dark right weapon anchor
+            img[170:186, 312:328] = (40, 220, 60)  # tiny high-sat green combat signifier (<0.2%)
+            # Add cinematic black letterbox bars top/bottom to verify auto-cropping
+            letterboxed = np.zeros((480, 640, 3), dtype=np.uint8)
+            letterboxed[60:420, :] = img
+
+            src = tmp_dir / "synthetic_midkey.png"
+            plate_out = tmp_dir / "plate.jpg"
+            cv2.imwrite(str(src), letterboxed)
+
+            server = UE427McpServer()
+            res, is_err = server.execute_tool(
+                "ue_media_analyze_frame",
+                {
+                    "image_path": str(src),
+                    "preset": "balanced_midkey",
+                    "save_plate": True,
+                    "plate_output_path": str(plate_out),
+                },
+            )
+            self.assertFalse(is_err)
+            self.assertTrue(res["ok"])
+            data = res["data"]
+            self.assertTrue(data["letterbox_cropped"])
+            self.assertEqual(data["verdict"], "PASS")
+            self.assertTrue(plate_out.is_file())
+            self.assertGreater(data["metrics"]["luminance"]["p5"], 15.0)
+            self.assertEqual(data["metrics"]["clipping"]["clipped_white_pct"], 0.0)
+            self.assertLess(data["metrics"]["chroma"]["pop_area_pct"], 1.0)
+            self.assertIn("greybox_blockout", VISUAL_PRESETS)
 
 
 if __name__ == "__main__":

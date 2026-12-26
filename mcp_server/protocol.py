@@ -12,6 +12,7 @@ from . import MCP_PROTOCOL_VERSION, __version__
 from .bridge_client import BridgeClientError, EditorBridgeClient
 from .media_composer import compose_before_after_image, encode_frames_to_mp4
 from .output_guard import apply_output_guard
+from .visual_audit import VISUAL_PRESETS, analyze_frame
 from .ue_cli import (
     build_editor,
     generate_project_files,
@@ -157,6 +158,27 @@ OFFLINE_TOOLS: list[dict[str, Any]] = [
                 "before_label": {"type": "string", "default": "BEFORE"},
                 "after_label": {"type": "string", "default": "AFTER"},
                 "output_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ue_media_analyze_frame",
+        "description": "Run style-agnostic photometric visual comfort & readability analysis on a screenshot (luminance percentiles, clipping, saturation budget, spatial contrast) and optionally render a 2x2 diagnostic plate (Original/Greyscale/ValueBands/PopIsolation).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["image_path"],
+            "properties": {
+                "image_path": {"type": "string", "description": "Absolute path to screenshot (JPG/PNG)."},
+                "preset": {
+                    "type": "string",
+                    "enum": list(VISUAL_PRESETS.keys()),
+                    "default": "balanced_midkey",
+                    "description": "Lighting/gameplay condition preset (style-agnostic).",
+                },
+                "save_plate": {"type": "boolean", "default": True, "description": "Render 2x2 diagnostic plate image next to source (or at plate_output_path)."},
+                "plate_output_path": {"type": "string", "description": "Optional explicit output path for 2x2 diagnostic plate."},
+                "thresholds": {"type": "object", "description": "Optional numeric threshold overrides for preset rules."},
+                "crop_letterbox": {"type": "boolean", "default": True, "description": "Auto-crop cinematic top/bottom black bars before measuring."},
             },
         },
     },
@@ -614,6 +636,17 @@ class UE427McpServer:
                 output_path=Path(str(args["output_path"])) if args.get("output_path") else None,
                 before_label=str(args.get("before_label", "BEFORE")),
                 after_label=str(args.get("after_label", "AFTER")),
+            )
+            return res, not res.get("ok", False)
+        if name == "ue_media_analyze_frame":
+            raw_thresholds = args.get("thresholds")
+            res = analyze_frame(
+                image_path=Path(str(args.get("image_path", ""))),
+                preset=str(args.get("preset", "balanced_midkey")),
+                save_plate=bool(args.get("save_plate", True)),
+                plate_output_path=Path(str(args["plate_output_path"])) if args.get("plate_output_path") else None,
+                thresholds=raw_thresholds if isinstance(raw_thresholds, dict) else None,
+                crop_letterbox=bool(args.get("crop_letterbox", True)),
             )
             return res, not res.get("ok", False)
         if name == "ue_cli_prune_artifacts":

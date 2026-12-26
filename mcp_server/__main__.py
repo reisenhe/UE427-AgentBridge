@@ -57,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", dest="clear_all", action="store_true", help="Remove all temporary captures/logs/outputs/snapshots/reports")
     p.add_argument("--dry-run", action="store_true", help="Preview what would be pruned without deleting")
 
+    v = cli_sub.add_parser("analyze", help="Run style-agnostic photometric visual comfort & readability analysis on an image")
+    v.add_argument("image_path", help="Path to JPG/PNG image")
+    v.add_argument("--preset", default="balanced_midkey", help="Optical preset: balanced_midkey|dark_interior|bright_outdoor|combat_vfx|greybox_blockout")
+    v.add_argument("--no-plate", action="store_true", help="Skip rendering 2x2 diagnostic plate")
+    v.add_argument("--plate-out", default=None, help="Explicit output path for 2x2 diagnostic plate")
+
     c = cli_sub.add_parser("call", help="Invoke a live UE427AgentBridge tool over localhost")
     c.add_argument("tool_name", help="Bridge tool name (e.g. asset.list) or MCP tool name")
     c.add_argument("json_args", nargs="?", default="{}", help="JSON object of tool arguments")
@@ -123,6 +129,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             res, is_err = server.execute_tool(
                 "ue_cli_prune_artifacts",
                 {"clear_all": args.clear_all, "dry_run": args.dry_run},
+            )
+        elif action == "analyze":
+            res, is_err = server.execute_tool(
+                "ue_media_analyze_frame",
+                {
+                    "image_path": args.image_path,
+                    "preset": args.preset,
+                    "save_plate": not args.no_plate,
+                    "plate_output_path": args.plate_out,
+                },
             )
         elif action == "tools":
             print(json.dumps(server.list_tools(), ensure_ascii=False, indent=2))
