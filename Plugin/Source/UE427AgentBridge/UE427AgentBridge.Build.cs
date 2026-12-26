@@ -37,5 +37,10 @@ public class UE427AgentBridge : ModuleRules
 				"UnrealEd"
 			}
 		);
+
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PrivateDependencyModuleNames.Add("LiveCoding");
+		}
 	}
 }

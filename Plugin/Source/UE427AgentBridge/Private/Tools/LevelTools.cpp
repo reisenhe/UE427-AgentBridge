@@ -2,6 +2,7 @@
 
 #include "Tools/LevelTools.h"
 
+#include "Components/ActorComponent.h"
 #include "Core/AgentBridgeJsonUtils.h"
 #include "Core/AgentBridgeRegistry.h"
 #include "Editor.h"
@@ -31,7 +32,7 @@ namespace AgentBridgeLevelTools
 			return World;
 		}
 
-		static TSharedRef<FJsonObject> BuildActorSummary(AActor* Actor, bool bIncludeBounds, bool bIncludeRotScale)
+		static TSharedRef<FJsonObject> BuildActorSummary(AActor* Actor, bool bIncludeBounds, bool bIncludeRotScale, bool bIncludeComponents = false)
 		{
 			TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
 			Obj->SetStringField(TEXT("label"), Actor->GetActorLabel());
@@ -52,6 +53,10 @@ namespace AgentBridgeLevelTools
 				BoundsObj->SetArrayField(TEXT("origin"), AgentBridgeJsonUtils::MakeVectorArray(Origin));
 				BoundsObj->SetArrayField(TEXT("extent"), AgentBridgeJsonUtils::MakeVectorArray(Extent));
 				Obj->SetObjectField(TEXT("bounds"), BoundsObj);
+			}
+			if (bIncludeComponents)
+			{
+				Obj->SetArrayField(TEXT("components"), AgentBridgeJsonUtils::ListSubComponents(Actor));
 			}
 			if (Actor->Tags.Num() > 0)
 			{
@@ -82,9 +87,11 @@ namespace AgentBridgeLevelTools
 			bool bSelectedOnly = false;
 			bool bIncludeBounds = false;
 			bool bIncludeRotScale = false;
+			bool bIncludeComponents = false;
 			Params->TryGetBoolField(TEXT("selected_only"), bSelectedOnly);
 			Params->TryGetBoolField(TEXT("include_bounds"), bIncludeBounds);
 			Params->TryGetBoolField(TEXT("include_rotation_scale"), bIncludeRotScale);
+			Params->TryGetBoolField(TEXT("include_components"), bIncludeComponents);
 
 			int32 Limit = 50;
 			double LimitNum = 50.0;
@@ -146,7 +153,7 @@ namespace AgentBridgeLevelTools
 			const int32 EndIdx = FMath::Min(Matched.Num(), Offset + Limit);
 			for (int32 i = Offset; i < EndIdx; ++i)
 			{
-				Items.Add(MakeShared<FJsonValueObject>(BuildActorSummary(Matched[i], bIncludeBounds, bIncludeRotScale)));
+				Items.Add(MakeShared<FJsonValueObject>(BuildActorSummary(Matched[i], bIncludeBounds, bIncludeRotScale, bIncludeComponents)));
 			}
 
 			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -292,6 +299,66 @@ namespace AgentBridgeLevelTools
 			return Matches[0];
 		}
 
+		static FAgentBridgeResult HandleInspectActor(const TSharedRef<FJsonObject>& Params)
+		{
+			FString WorldErr;
+			UWorld* World = GetEditorWorld(WorldErr);
+			if (World == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NO_EDITOR_WORLD"), WorldErr);
+			}
+
+			FString Identifier;
+			if (!Params->TryGetStringField(TEXT("actor_identifier"), Identifier) || Identifier.IsEmpty())
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("actor_identifier is required."));
+			}
+
+			FString ResolveErr;
+			AActor* Actor = ResolveUniqueActor(World, Identifier, ResolveErr);
+			if (Actor == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("ACTOR_NOT_FOUND"), ResolveErr);
+			}
+
+			TSet<FString> FieldWhitelist;
+			const TArray<TSharedPtr<FJsonValue>>* FieldsArr = nullptr;
+			if (Params->TryGetArrayField(TEXT("fields"), FieldsArr) && FieldsArr != nullptr)
+			{
+				for (const TSharedPtr<FJsonValue>& Val : *FieldsArr)
+				{
+					if (Val.IsValid() && Val->Type == EJson::String && !Val->AsString().IsEmpty())
+					{
+						FieldWhitelist.Add(Val->AsString());
+					}
+				}
+			}
+
+			bool bExcludeDefaults = true;
+			Params->TryGetBoolField(TEXT("exclude_defaults"), bExcludeDefaults);
+			FString ComponentName;
+			Params->TryGetStringField(TEXT("component"), ComponentName);
+
+			TSharedRef<FJsonObject> Data = BuildActorSummary(Actor, true, true, ComponentName.IsEmpty());
+			if (!ComponentName.IsEmpty())
+			{
+				FString CompErr;
+				UActorComponent* Comp = AgentBridgeJsonUtils::FindSubComponentByName(Actor, ComponentName, CompErr);
+				if (Comp == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), CompErr);
+				}
+				Data->SetStringField(TEXT("component"), Comp->GetName());
+				Data->SetStringField(TEXT("component_class"), Comp->GetClass()->GetPathName());
+				Data->SetObjectField(TEXT("properties"), AgentBridgeJsonUtils::ExportObjectProperties(Comp, FieldWhitelist, bExcludeDefaults, false));
+			}
+			else
+			{
+				Data->SetObjectField(TEXT("properties"), AgentBridgeJsonUtils::ExportObjectProperties(Actor, FieldWhitelist, bExcludeDefaults, false));
+			}
+			return FAgentBridgeResult::Success(Data);
+		}
+
 		static FAgentBridgeResult HandlePatchActor(const TSharedRef<FJsonObject>& Params)
 		{
 			FString WorldErr;
@@ -384,8 +451,20 @@ namespace AgentBridgeLevelTools
 				const TSharedPtr<FJsonObject>* PropsObj = nullptr;
 				if (Params->TryGetObjectField(TEXT("properties"), PropsObj) && PropsObj != nullptr && PropsObj->IsValid())
 				{
+					UObject* PropTarget = Actor;
+					FString ComponentName;
+					if (Params->TryGetStringField(TEXT("component"), ComponentName) && !ComponentName.IsEmpty())
+					{
+						FString CompErr;
+						UActorComponent* Comp = AgentBridgeJsonUtils::FindSubComponentByName(Actor, ComponentName, CompErr);
+						if (Comp == nullptr)
+						{
+							return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), CompErr);
+						}
+						PropTarget = Comp;
+					}
 					FString PatchErr;
-					if (!AgentBridgeJsonUtils::PatchObjectProperties(Actor, PropsObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
+					if (!AgentBridgeJsonUtils::PatchObjectProperties(PropTarget, PropsObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
 					{
 						return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
 					}
@@ -415,9 +494,20 @@ namespace AgentBridgeLevelTools
 				TEXT("List actors in the active editor world with compact fields, filters, and pagination."),
 				EAgentBridgePermission::Read,
 				EAgentBridgeContext::Any,
-				TEXT("{\"type\":\"object\",\"properties\":{\"class_filter\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"name_contains\":{\"type\":\"string\"},\"selected_only\":{\"type\":\"boolean\",\"default\":false},\"include_bounds\":{\"type\":\"boolean\",\"default\":false},\"include_rotation_scale\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"default\":50,\"maximum\":200},\"offset\":{\"type\":\"integer\",\"default\":0}}}")
+				TEXT("{\"type\":\"object\",\"properties\":{\"class_filter\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"name_contains\":{\"type\":\"string\"},\"selected_only\":{\"type\":\"boolean\",\"default\":false},\"include_bounds\":{\"type\":\"boolean\",\"default\":false},\"include_rotation_scale\":{\"type\":\"boolean\",\"default\":false},\"include_components\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"default\":50,\"maximum\":200},\"offset\":{\"type\":\"integer\",\"default\":0}}}")
 			},
 			&Internal::HandleListActors));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("level.inspect_actor")),
+				TEXT("level"),
+				TEXT("Inspect a uniquely matched level actor's transform, component list, and reflected properties (or a specific sub-component's properties)."),
+				EAgentBridgePermission::Read,
+				EAgentBridgeContext::Any,
+				TEXT("{\"type\":\"object\",\"required\":[\"actor_identifier\"],\"properties\":{\"actor_identifier\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_defaults\":{\"type\":\"boolean\",\"default\":true}}}")
+			},
+			&Internal::HandleInspectActor));
 
 		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
 			FAgentBridgeToolSpec{
@@ -434,10 +524,10 @@ namespace AgentBridgeLevelTools
 			FAgentBridgeToolSpec{
 				FName(TEXT("level.patch_actor")),
 				TEXT("level"),
-				TEXT("Modify Transform, label, tags, or reflected properties on a uniquely matched actor inside an undoable transaction."),
+				TEXT("Modify Transform, label, tags, or reflected properties on a uniquely matched actor (or its sub-component) inside an undoable transaction."),
 				EAgentBridgePermission::Write,
 				EAgentBridgeContext::EditorOnly,
-				TEXT("{\"type\":\"object\",\"required\":[\"actor_identifier\"],\"properties\":{\"actor_identifier\":{\"type\":\"string\"},\"location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"scale\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"label\":{\"type\":\"string\"},\"add_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"remove_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"properties\":{\"type\":\"object\"}}}")
+				TEXT("{\"type\":\"object\",\"required\":[\"actor_identifier\"],\"properties\":{\"actor_identifier\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\"location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"scale\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"label\":{\"type\":\"string\"},\"add_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"remove_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"properties\":{\"type\":\"object\"}}}")
 			},
 			&Internal::HandlePatchActor));
 	}

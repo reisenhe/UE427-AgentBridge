@@ -18,6 +18,10 @@
 #include "Modules/ModuleManager.h"
 #include "PlayInEditorDataTypes.h"
 
+#if PLATFORM_WINDOWS
+#include "ILiveCodingModule.h"
+#endif
+
 namespace AgentBridgeRuntimeTools
 {
 	namespace Internal
@@ -377,6 +381,43 @@ namespace AgentBridgeRuntimeTools
 				Data->SetBoolField(TEXT("shutdown_requested"), true);
 				Data->SetBoolField(TEXT("forced"), bForce);
 				return FAgentBridgeResult::Success(Data);
+			}));
+
+		// runtime.live_coding_compile
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("runtime.live_coding_compile")),
+				TEXT("runtime"),
+				TEXT("Trigger in-editor Live Coding hot compile for .cpp implementation changes (requires Live Coding enabled in editor; use ue_cli_safe_restart_editor for header/reflection edits)."),
+				EAgentBridgePermission::Exec,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"properties\":{}}")
+			},
+			[](const TSharedRef<FJsonObject>&) -> FAgentBridgeResult
+			{
+#if PLATFORM_WINDOWS
+				ILiveCodingModule* LiveCoding = FModuleManager::GetModulePtr<ILiveCodingModule>(LIVE_CODING_MODULE_NAME);
+				if (LiveCoding == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("LIVE_CODING_UNAVAILABLE"), TEXT("LiveCoding module is not loaded. Use ue_cli_safe_restart_editor instead."));
+				}
+				if (!LiveCoding->IsEnabledForSession())
+				{
+					return FAgentBridgeResult::Fail(TEXT("LIVE_CODING_DISABLED"), TEXT("Live Coding is disabled in this editor session (enable it in Editor Preferences -> Live Coding, or use ue_cli_safe_restart_editor)."));
+				}
+				if (LiveCoding->IsCompiling())
+				{
+					return FAgentBridgeResult::Fail(TEXT("LIVE_CODING_BUSY"), TEXT("A Live Coding compile is already in progress."));
+				}
+
+				LiveCoding->Compile();
+				TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+				Data->SetBoolField(TEXT("started"), true);
+				Data->SetStringField(TEXT("note"), TEXT("Live Coding triggered asynchronously; inspect runtime.read_log (category=LogLiveCoding) for completion status."));
+				return FAgentBridgeResult::Success(Data);
+#else
+				return FAgentBridgeResult::Fail(TEXT("UNSUPPORTED_PLATFORM"), TEXT("Live Coding is only supported on Windows."));
+#endif
 			}));
 	}
 }

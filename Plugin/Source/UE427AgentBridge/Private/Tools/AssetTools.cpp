@@ -4,13 +4,22 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
+#include "Components/ActorComponent.h"
+#include "Components/SceneComponent.h"
 #include "Core/AgentBridgeJsonUtils.h"
 #include "Core/AgentBridgeRegistry.h"
 #include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/DataAsset.h"
 #include "Engine/DataTable.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
 #include "FileHelpers.h"
+#include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/CompilerResultsLog.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
@@ -201,6 +210,8 @@ namespace AgentBridgeAssetTools
 			Params->TryGetBoolField(TEXT("exclude_defaults"), bExcludeDefaults);
 			bool bIncludeTangents = false;
 			Params->TryGetBoolField(TEXT("include_tangents"), bIncludeTangents);
+			FString ComponentName;
+			Params->TryGetStringField(TEXT("component"), ComponentName);
 
 			FString LoadErr;
 			UObject* Asset = AgentBridgeJsonUtils::LoadAssetOrObject(AssetPath, LoadErr);
@@ -213,6 +224,20 @@ namespace AgentBridgeAssetTools
 			Data->SetStringField(TEXT("asset_path"), Asset->GetPathName());
 			Data->SetStringField(TEXT("class"), Asset->GetClass()->GetPathName());
 			Data->SetBoolField(TEXT("is_dirty"), Asset->GetOutermost() ? Asset->GetOutermost()->IsDirty() : false);
+
+			if (!ComponentName.IsEmpty())
+			{
+				FString CompErr;
+				UActorComponent* Comp = AgentBridgeJsonUtils::FindSubComponentByName(Asset, ComponentName, CompErr);
+				if (Comp == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), CompErr);
+				}
+				Data->SetStringField(TEXT("component"), Comp->GetName());
+				Data->SetStringField(TEXT("component_class"), Comp->GetClass()->GetPathName());
+				Data->SetObjectField(TEXT("properties"), AgentBridgeJsonUtils::ExportObjectProperties(Comp, FieldWhitelist, bExcludeDefaults, bIncludeTangents));
+				return FAgentBridgeResult::Success(Data);
+			}
 
 			if (UDataTable* DataTable = Cast<UDataTable>(Asset))
 			{
@@ -230,10 +255,49 @@ namespace AgentBridgeAssetTools
 				{
 					Data->SetStringField(TEXT("generated_class"), Bp->GeneratedClass ? Bp->GeneratedClass->GetPathName() : FString());
 				}
+				const TArray<TSharedPtr<FJsonValue>> Comps = AgentBridgeJsonUtils::ListSubComponents(Asset);
+				if (Comps.Num() > 0)
+				{
+					Data->SetArrayField(TEXT("components"), Comps);
+				}
 				Data->SetObjectField(TEXT("properties"), AgentBridgeJsonUtils::ExportObjectProperties(Asset, FieldWhitelist, bExcludeDefaults, bIncludeTangents));
 			}
 
 			return FAgentBridgeResult::Success(Data);
+		}
+
+		static TSharedRef<FJsonObject> CompileBlueprintWithReport(UBlueprint* Blueprint)
+		{
+			FCompilerResultsLog Results;
+			Results.bSilentMode = true;
+			FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &Results);
+
+			TArray<TSharedPtr<FJsonValue>> MessagesArr;
+			TSet<FString> SeenMessages;
+			for (int32 i = 0; i < Results.Messages.Num() && MessagesArr.Num() < 20; ++i)
+			{
+				const TSharedRef<FTokenizedMessage>& Msg = Results.Messages[i];
+				const EMessageSeverity::Type Sev = Msg->GetSeverity();
+				if (Sev == EMessageSeverity::Error || Sev == EMessageSeverity::Warning || Sev == EMessageSeverity::PerformanceWarning)
+				{
+					const FString Text = Msg->ToText().ToString();
+					if (!SeenMessages.Contains(Text))
+					{
+						SeenMessages.Add(Text);
+						MessagesArr.Add(MakeShared<FJsonValueString>(Text));
+					}
+				}
+			}
+
+			TSharedRef<FJsonObject> Report = MakeShared<FJsonObject>();
+			Report->SetNumberField(TEXT("num_errors"), Results.NumErrors);
+			Report->SetNumberField(TEXT("num_warnings"), Results.NumWarnings);
+			Report->SetBoolField(TEXT("up_to_date"), Blueprint->Status == BS_UpToDate || Blueprint->Status == BS_UpToDateWithWarnings);
+			if (MessagesArr.Num() > 0)
+			{
+				Report->SetArrayField(TEXT("messages"), MessagesArr);
+			}
+			return Report;
 		}
 
 		static FAgentBridgeResult HandleCreateDataAsset(const TSharedRef<FJsonObject>& Params)
@@ -347,17 +411,44 @@ namespace AgentBridgeAssetTools
 
 			bool bSave = false;
 			Params->TryGetBoolField(TEXT("save"), bSave);
+			bool bCompileBlueprint = true;
+			Params->TryGetBoolField(TEXT("compile_blueprint"), bCompileBlueprint);
+			FString ComponentName;
+			Params->TryGetStringField(TEXT("component"), ComponentName);
 			FString TxLabel = FString::Printf(TEXT("AgentBridge: Patch %s"), *Asset->GetName());
 			Params->TryGetStringField(TEXT("transaction_label"), TxLabel);
 
+			UObject* PatchTarget = Asset;
+			if (!ComponentName.IsEmpty())
+			{
+				FString CompErr;
+				UActorComponent* Comp = AgentBridgeJsonUtils::FindSubComponentByName(Asset, ComponentName, CompErr);
+				if (Comp == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), CompErr);
+				}
+				PatchTarget = Comp;
+			}
+
 			TArray<FString> ChangedFields;
 			TArray<FString> Warnings;
+			TSharedPtr<FJsonObject> CompileReport;
 			{
 				const FScopedTransaction Transaction(FText::FromString(TxLabel));
 				FString PatchErr;
-				if (!AgentBridgeJsonUtils::PatchObjectProperties(Asset, PropertiesObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
+				if (!AgentBridgeJsonUtils::PatchObjectProperties(PatchTarget, PropertiesObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
 				{
 					return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
+				}
+				Asset->MarkPackageDirty();
+
+				if (UBlueprint* Bp = Cast<UBlueprint>(Asset))
+				{
+					FBlueprintEditorUtils::MarkBlueprintAsModified(Bp);
+					if (bCompileBlueprint)
+					{
+						CompileReport = CompileBlueprintWithReport(Bp);
+					}
 				}
 			}
 
@@ -375,11 +466,19 @@ namespace AgentBridgeAssetTools
 
 			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
 			Data->SetStringField(TEXT("asset_path"), Asset->GetPathName());
+			if (!ComponentName.IsEmpty())
+			{
+				Data->SetStringField(TEXT("component"), PatchTarget->GetName());
+			}
 			Data->SetBoolField(TEXT("dirty"), Asset->GetOutermost() ? Asset->GetOutermost()->IsDirty() : false);
 			Data->SetBoolField(TEXT("saved"), bSavedOk);
 			if (!SavedFile.IsEmpty())
 			{
 				Data->SetStringField(TEXT("saved_file"), SavedFile);
+			}
+			if (CompileReport.IsValid())
+			{
+				Data->SetObjectField(TEXT("blueprint_compile"), CompileReport);
 			}
 			TArray<TSharedPtr<FJsonValue>> ChangedArr;
 			for (const FString& F : ChangedFields) ChangedArr.Add(MakeShared<FJsonValueString>(F));
@@ -388,6 +487,261 @@ namespace AgentBridgeAssetTools
 			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TxLabel);
 			Res.Warnings = MoveTemp(Warnings);
 			return Res;
+		}
+
+		static FAgentBridgeResult HandleCreateBlueprint(const TSharedRef<FJsonObject>& Params)
+		{
+			FString ParentClassPath;
+			FString AssetPath;
+			if (!Params->TryGetStringField(TEXT("parent_class"), ParentClassPath) || !Params->TryGetStringField(TEXT("asset_path"), AssetPath))
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("parent_class and asset_path are required."));
+			}
+
+			FString ClassErr;
+			UClass* ParentClass = AgentBridgeJsonUtils::ResolveClassByPathOrName(ParentClassPath, ClassErr);
+			if (ParentClass == nullptr || !FKismetEditorUtilities::CanCreateBlueprintOfClass(ParentClass))
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_CLASS"), ClassErr.IsEmpty() ? FString::Printf(TEXT("Cannot create Blueprint subclass of %s."), *ParentClassPath) : ClassErr);
+			}
+
+			const FString PackageName = FPackageName::ObjectPathToPackageName(AssetPath);
+			const FString AssetName = FPackageName::GetLongPackageAssetName(PackageName);
+			if (!FPackageName::IsValidLongPackageName(PackageName) || AssetName.IsEmpty())
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_PATH"), FString::Printf(TEXT("Invalid package path: %s"), *AssetPath));
+			}
+
+			const FString FullObjectPath = FString::Printf(TEXT("%s.%s"), *PackageName, *AssetName);
+			if (StaticLoadObject(UObject::StaticClass(), nullptr, *FullObjectPath) != nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("ASSET_EXISTS"), FString::Printf(TEXT("Asset already exists: %s"), *FullObjectPath));
+			}
+
+			bool bSave = false;
+			Params->TryGetBoolField(TEXT("save"), bSave);
+
+			TArray<FString> ChangedFields;
+			TArray<FString> Warnings;
+			UBlueprint* NewBlueprint = nullptr;
+			TSharedPtr<FJsonObject> CompileReport;
+			{
+				const FScopedTransaction Transaction(FText::FromString(FString::Printf(TEXT("AgentBridge: Create Blueprint %s"), *AssetName)));
+				UPackage* Package = CreatePackage(*PackageName);
+				if (Package == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("CREATE_PACKAGE_FAILED"), FString::Printf(TEXT("Failed to create package: %s"), *PackageName));
+				}
+
+				NewBlueprint = FKismetEditorUtilities::CreateBlueprint(
+					ParentClass,
+					Package,
+					FName(*AssetName),
+					BPTYPE_Normal,
+					UBlueprint::StaticClass(),
+					UBlueprintGeneratedClass::StaticClass());
+				if (NewBlueprint == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("CREATE_BLUEPRINT_FAILED"), TEXT("FKismetEditorUtilities::CreateBlueprint returned null."));
+				}
+
+				const TSharedPtr<FJsonObject>* InitialProps = nullptr;
+				if (Params->TryGetObjectField(TEXT("properties"), InitialProps) && InitialProps != nullptr && InitialProps->IsValid())
+				{
+					FString PatchErr;
+					if (!AgentBridgeJsonUtils::PatchObjectProperties(NewBlueprint, InitialProps->ToSharedRef(), ChangedFields, Warnings, PatchErr))
+					{
+						return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
+					}
+				}
+
+				CompileReport = CompileBlueprintWithReport(NewBlueprint);
+				FAssetRegistryModule::AssetCreated(NewBlueprint);
+				NewBlueprint->MarkPackageDirty();
+			}
+
+			FString SavedFile;
+			bool bSavedOk = false;
+			if (bSave)
+			{
+				FString SaveErr;
+				bSavedOk = AgentBridgeJsonUtils::SavePackageToDisk(NewBlueprint->GetOutermost(), SavedFile, SaveErr);
+				if (!bSavedOk)
+				{
+					return FAgentBridgeResult::Fail(TEXT("SAVE_FAILED"), SaveErr);
+				}
+			}
+
+			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+			Data->SetStringField(TEXT("asset_path"), NewBlueprint->GetPathName());
+			Data->SetStringField(TEXT("parent_class"), ParentClass->GetPathName());
+			Data->SetStringField(TEXT("generated_class"), NewBlueprint->GeneratedClass ? NewBlueprint->GeneratedClass->GetPathName() : FString());
+			Data->SetBoolField(TEXT("saved"), bSavedOk);
+			if (!SavedFile.IsEmpty())
+			{
+				Data->SetStringField(TEXT("saved_file"), SavedFile);
+			}
+			if (CompileReport.IsValid())
+			{
+				Data->SetObjectField(TEXT("blueprint_compile"), CompileReport);
+			}
+			Data->SetArrayField(TEXT("components"), AgentBridgeJsonUtils::ListSubComponents(NewBlueprint));
+
+			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("create_blueprint"));
+			Res.Warnings = MoveTemp(Warnings);
+			return Res;
+		}
+
+		static FAgentBridgeResult HandleBlueprintAddComponent(const TSharedRef<FJsonObject>& Params)
+		{
+			FString AssetPath, ComponentClassPath, ComponentName;
+			if (!Params->TryGetStringField(TEXT("asset_path"), AssetPath) ||
+				!Params->TryGetStringField(TEXT("component_class"), ComponentClassPath) ||
+				!Params->TryGetStringField(TEXT("component_name"), ComponentName))
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("asset_path, component_class, and component_name are required."));
+			}
+
+			FString LoadErr;
+			UBlueprint* Blueprint = Cast<UBlueprint>(AgentBridgeJsonUtils::LoadAssetOrObject(AssetPath, LoadErr));
+			if (Blueprint == nullptr || Blueprint->SimpleConstructionScript == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NOT_A_BLUEPRINT"), LoadErr.IsEmpty() ? TEXT("Asset is not an Actor Blueprint with SimpleConstructionScript.") : LoadErr);
+			}
+
+			FString ClassErr;
+			UClass* CompClass = AgentBridgeJsonUtils::ResolveClassByPathOrName(ComponentClassPath, ClassErr);
+			if (CompClass == nullptr || !CompClass->IsChildOf(UActorComponent::StaticClass()) || CompClass->HasAnyClassFlags(CLASS_Abstract))
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_COMPONENT_CLASS"), ClassErr.IsEmpty() ? TEXT("component_class must resolve to a concrete UActorComponent subclass.") : ClassErr);
+			}
+
+			if (Blueprint->SimpleConstructionScript->FindSCSNode(FName(*ComponentName)) != nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("COMPONENT_EXISTS"), FString::Printf(TEXT("SCS component '%s' already exists on %s."), *ComponentName, *Blueprint->GetName()));
+			}
+
+			FString ParentComponentName;
+			Params->TryGetStringField(TEXT("parent_component"), ParentComponentName);
+			bool bCompile = true;
+			Params->TryGetBoolField(TEXT("compile"), bCompile);
+			bool bSave = false;
+			Params->TryGetBoolField(TEXT("save"), bSave);
+
+			TArray<FString> ChangedFields;
+			TArray<FString> Warnings;
+			TSharedPtr<FJsonObject> CompileReport;
+			USCS_Node* NewNode = nullptr;
+			{
+				const FScopedTransaction Transaction(FText::FromString(FString::Printf(TEXT("AgentBridge: Add Component %s to %s"), *ComponentName, *Blueprint->GetName())));
+				Blueprint->Modify();
+				Blueprint->SimpleConstructionScript->Modify();
+
+				NewNode = Blueprint->SimpleConstructionScript->CreateNode(CompClass, FName(*ComponentName));
+				if (NewNode == nullptr || NewNode->ComponentTemplate == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("CREATE_NODE_FAILED"), TEXT("SimpleConstructionScript::CreateNode returned null."));
+				}
+
+				bool bAttached = false;
+				if (!ParentComponentName.IsEmpty())
+				{
+					if (USCS_Node* ParentScs = Blueprint->SimpleConstructionScript->FindSCSNode(FName(*ParentComponentName)))
+					{
+						ParentScs->AddChildNode(NewNode);
+						bAttached = true;
+					}
+					else
+					{
+						FString FindErr;
+						if (USceneComponent* NativeParent = Cast<USceneComponent>(AgentBridgeJsonUtils::FindSubComponentByName(Blueprint, ParentComponentName, FindErr)))
+						{
+							NewNode->SetParent(NativeParent);
+							Blueprint->SimpleConstructionScript->AddNode(NewNode);
+							bAttached = true;
+						}
+						else
+						{
+							return FAgentBridgeResult::Fail(TEXT("PARENT_COMPONENT_NOT_FOUND"), FString::Printf(TEXT("parent_component '%s' not found on %s."), *ParentComponentName, *Blueprint->GetName()));
+						}
+					}
+				}
+				if (!bAttached)
+				{
+					Blueprint->SimpleConstructionScript->AddNode(NewNode);
+				}
+
+				const TSharedPtr<FJsonObject>* PropsObj = nullptr;
+				if (Params->TryGetObjectField(TEXT("properties"), PropsObj) && PropsObj != nullptr && PropsObj->IsValid())
+				{
+					FString PatchErr;
+					if (!AgentBridgeJsonUtils::PatchObjectProperties(NewNode->ComponentTemplate, PropsObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
+					{
+						return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
+					}
+				}
+
+				FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+				if (bCompile)
+				{
+					CompileReport = CompileBlueprintWithReport(Blueprint);
+				}
+				Blueprint->MarkPackageDirty();
+			}
+
+			FString SavedFile;
+			bool bSavedOk = false;
+			if (bSave)
+			{
+				FString SaveErr;
+				bSavedOk = AgentBridgeJsonUtils::SavePackageToDisk(Blueprint->GetOutermost(), SavedFile, SaveErr);
+				if (!bSavedOk)
+				{
+					return FAgentBridgeResult::Fail(TEXT("SAVE_FAILED"), SaveErr);
+				}
+			}
+
+			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+			Data->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
+			Data->SetStringField(TEXT("component_name"), NewNode->GetVariableName().ToString());
+			Data->SetStringField(TEXT("component_class"), CompClass->GetPathName());
+			Data->SetBoolField(TEXT("saved"), bSavedOk);
+			if (CompileReport.IsValid())
+			{
+				Data->SetObjectField(TEXT("blueprint_compile"), CompileReport);
+			}
+			Data->SetArrayField(TEXT("components"), AgentBridgeJsonUtils::ListSubComponents(Blueprint));
+
+			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("blueprint_add_component"));
+			Res.Warnings = MoveTemp(Warnings);
+			return Res;
+		}
+
+		static FAgentBridgeResult HandleCompileBlueprint(const TSharedRef<FJsonObject>& Params)
+		{
+			FString AssetPath;
+			if (!Params->TryGetStringField(TEXT("asset_path"), AssetPath) || AssetPath.IsEmpty())
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("asset_path is required."));
+			}
+
+			FString LoadErr;
+			UBlueprint* Blueprint = Cast<UBlueprint>(AgentBridgeJsonUtils::LoadAssetOrObject(AssetPath, LoadErr));
+			if (Blueprint == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NOT_A_BLUEPRINT"), LoadErr.IsEmpty() ? TEXT("Asset is not a UBlueprint.") : LoadErr);
+			}
+
+			TSharedRef<FJsonObject> Report = CompileBlueprintWithReport(Blueprint);
+			Report->SetStringField(TEXT("asset_path"), Blueprint->GetPathName());
+			const bool bOk = static_cast<int32>(Report->GetNumberField(TEXT("num_errors"))) == 0;
+			if (!bOk)
+			{
+				FAgentBridgeResult FailRes = FAgentBridgeResult::Fail(TEXT("BLUEPRINT_COMPILE_FAILED"), TEXT("Blueprint compiled with errors."));
+				FailRes.Data = Report;
+				return FailRes;
+			}
+			return FAgentBridgeResult::Success(Report);
 		}
 
 		static FAgentBridgeResult HandleSave(const TSharedRef<FJsonObject>& Params)
@@ -612,12 +966,45 @@ namespace AgentBridgeAssetTools
 			FAgentBridgeToolSpec{
 				FName(TEXT("asset.inspect")),
 				TEXT("asset"),
-				TEXT("Inspect UDataAsset, UDataTable, Blueprint CDO, or MaterialInstance properties via reflection with optional field projection."),
+				TEXT("Inspect UDataAsset, UDataTable, Blueprint CDO/components, or MaterialInstance properties via reflection with optional field/component targeting."),
 				EAgentBridgePermission::Read,
 				EAgentBridgeContext::Any,
-				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\"],\"properties\":{\"asset_path\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_defaults\":{\"type\":\"boolean\",\"default\":false},\"include_tangents\":{\"type\":\"boolean\",\"default\":false}}}")
+				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\"],\"properties\":{\"asset_path\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_defaults\":{\"type\":\"boolean\",\"default\":false},\"include_tangents\":{\"type\":\"boolean\",\"default\":false}}}")
 			},
 			&Internal::HandleInspect));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("asset.create_blueprint")),
+				TEXT("blueprint"),
+				TEXT("Create a shallow Blueprint subclass of a C++ or Blueprint parent_class inside an undoable transaction (save=false by default)."),
+				EAgentBridgePermission::Write,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"required\":[\"parent_class\",\"asset_path\"],\"properties\":{\"parent_class\":{\"type\":\"string\"},\"asset_path\":{\"type\":\"string\"},\"properties\":{\"type\":\"object\"},\"save\":{\"type\":\"boolean\",\"default\":false}}}")
+			},
+			&Internal::HandleCreateBlueprint));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("blueprint.add_component")),
+				TEXT("blueprint"),
+				TEXT("Add a UActorComponent node to a Blueprint's SimpleConstructionScript, optionally attach to parent_component, patch properties, and compile."),
+				EAgentBridgePermission::Write,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\",\"component_class\",\"component_name\"],\"properties\":{\"asset_path\":{\"type\":\"string\"},\"component_class\":{\"type\":\"string\"},\"component_name\":{\"type\":\"string\"},\"parent_component\":{\"type\":\"string\"},\"properties\":{\"type\":\"object\"},\"compile\":{\"type\":\"boolean\",\"default\":true},\"save\":{\"type\":\"boolean\",\"default\":false}}}")
+			},
+			&Internal::HandleBlueprintAddComponent));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("asset.compile_blueprint")),
+				TEXT("blueprint"),
+				TEXT("Explicitly compile a Blueprint asset and return structured error/warning diagnostics."),
+				EAgentBridgePermission::Exec,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\"],\"properties\":{\"asset_path\":{\"type\":\"string\"}}}")
+			},
+			&Internal::HandleCompileBlueprint));
 
 		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
 			FAgentBridgeToolSpec{
@@ -634,10 +1021,10 @@ namespace AgentBridgeAssetTools
 			FAgentBridgeToolSpec{
 				FName(TEXT("asset.patch_properties")),
 				TEXT("asset"),
-				TEXT("Patch selected properties, FRuntimeFloatCurve keys, DataTable rows, or MaterialInstance parameters inside an undoable FScopedTransaction."),
+				TEXT("Patch selected properties, Blueprint sub-component properties, FRuntimeFloatCurve keys, DataTable rows, or MaterialInstance parameters inside an undoable FScopedTransaction."),
 				EAgentBridgePermission::Write,
 				EAgentBridgeContext::EditorOnly,
-				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\",\"properties\"],\"properties\":{\"asset_path\":{\"type\":\"string\"},\"properties\":{\"type\":\"object\"},\"save\":{\"type\":\"boolean\",\"default\":false},\"transaction_label\":{\"type\":\"string\"}}}")
+				TEXT("{\"type\":\"object\",\"required\":[\"asset_path\",\"properties\"],\"properties\":{\"asset_path\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\"properties\":{\"type\":\"object\"},\"compile_blueprint\":{\"type\":\"boolean\",\"default\":true},\"save\":{\"type\":\"boolean\",\"default\":false},\"transaction_label\":{\"type\":\"string\"}}}")
 			},
 			&Internal::HandlePatchProperties));
 

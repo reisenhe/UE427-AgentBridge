@@ -14,6 +14,7 @@ from .media_composer import compose_before_after_image, encode_frames_to_mp4
 from .output_guard import apply_output_guard
 from .ue_cli import (
     build_editor,
+    generate_project_files,
     get_env_info,
     launch_editor,
     prune_artifacts,
@@ -86,6 +87,16 @@ OFFLINE_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ue_cli_generate_project_files",
+        "description": "Refresh Visual Studio .sln/.vcxproj files via UnrealBuildTool -projectfiles after adding/removing C++ files or editing Build.cs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "ue_cli_launch_editor",
         "description": "Launch UE4Editor.exe for this project and wait until UE427AgentBridge is online and ready.",
         "inputSchema": {
@@ -98,12 +109,13 @@ OFFLINE_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ue_cli_safe_restart_editor",
-        "description": "Gracefully close UE4Editor (refusing if unsaved dirty maps/assets exist unless forced), optionally build Editor target, and relaunch until Bridge reconnects.",
+        "description": "Gracefully close UE4Editor (refusing if unsaved dirty maps/assets exist unless forced), optionally regenerate VS project files and build Editor target, then relaunch until Bridge reconnects.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string"},
                 "build": {"type": "boolean", "default": True},
+                "regenerate_project_files": {"type": "boolean", "default": False},
                 "force_discard_dirty": {"type": "boolean", "default": False},
                 "wait_ready_sec": {"type": "integer", "default": 90},
             },
@@ -210,16 +222,57 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
     },
     {
         "bridge_name": "asset.inspect",
-        "description": "Inspect UDataAsset, UDataTable, Blueprint CDO, or MaterialInstance properties via UE4 reflection with optional field projection.",
+        "description": "Inspect UDataAsset, UDataTable, Blueprint CDO/sub-components, or MaterialInstance properties via reflection with optional component and field projection.",
         "inputSchema": {
             "type": "object",
             "required": ["asset_path"],
             "properties": {
                 "asset_path": {"type": "string"},
+                "component": {"type": "string", "description": "Optional sub-component name on a Blueprint/Actor class (native or SCS)."},
                 "fields": {"type": "array", "items": {"type": "string"}, "description": "Optional whitelist of property names to return."},
                 "exclude_defaults": {"type": "boolean", "default": False},
                 "include_tangents": {"type": "boolean", "default": False, "description": "Expand FRuntimeFloatCurve tangent/interp metadata."},
             },
+        },
+    },
+    {
+        "bridge_name": "asset.create_blueprint",
+        "description": "Create a shallow Blueprint subclass of a C++ or Blueprint parent_class (supports Ctrl+Z; save=false by default).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["parent_class", "asset_path"],
+            "properties": {
+                "parent_class": {"type": "string"},
+                "asset_path": {"type": "string"},
+                "properties": {"type": "object", "default": {}},
+                "save": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "bridge_name": "blueprint.add_component",
+        "description": "Add a UActorComponent to a Blueprint's SCS tree, optionally attach to parent_component, patch properties, and compile.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["asset_path", "component_class", "component_name"],
+            "properties": {
+                "asset_path": {"type": "string"},
+                "component_class": {"type": "string"},
+                "component_name": {"type": "string"},
+                "parent_component": {"type": "string"},
+                "properties": {"type": "object", "default": {}},
+                "compile": {"type": "boolean", "default": True},
+                "save": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "bridge_name": "asset.compile_blueprint",
+        "description": "Explicitly compile a Blueprint asset and return structured error/warning diagnostics.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["asset_path"],
+            "properties": {"asset_path": {"type": "string"}},
         },
     },
     {
@@ -238,13 +291,15 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
     },
     {
         "bridge_name": "asset.patch_properties",
-        "description": "Patch selected properties (including FRuntimeFloatCurve keys and DataTable rows) on an asset or Blueprint CDO with FScopedTransaction.",
+        "description": "Patch selected properties (including Blueprint sub-components, FRuntimeFloatCurve keys, DataTable rows, and MIC parameters) with FScopedTransaction.",
         "inputSchema": {
             "type": "object",
             "required": ["asset_path", "properties"],
             "properties": {
                 "asset_path": {"type": "string"},
+                "component": {"type": "string", "description": "Optional sub-component name to patch on a Blueprint/Actor class."},
                 "properties": {"type": "object"},
+                "compile_blueprint": {"type": "boolean", "default": True},
                 "save": {"type": "boolean", "default": False},
                 "transaction_label": {"type": "string"},
             },
@@ -292,6 +347,20 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "bridge_name": "level.inspect_actor",
+        "description": "Inspect a uniquely matched level actor's transform, component list, and reflected properties (or a specific sub-component).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["actor_identifier"],
+            "properties": {
+                "actor_identifier": {"type": "string"},
+                "component": {"type": "string"},
+                "fields": {"type": "array", "items": {"type": "string"}},
+                "exclude_defaults": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
         "bridge_name": "level.spawn_actor",
         "description": "Spawn an actor in the active editor world inside an undoable FScopedTransaction.",
         "inputSchema": {
@@ -310,12 +379,13 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
     },
     {
         "bridge_name": "level.patch_actor",
-        "description": "Modify Transform, tags, label, or reflected properties on an actor by label, name, or tag inside an undoable transaction.",
+        "description": "Modify Transform, tags, label, or reflected properties on an actor (or its sub-component) by label, name, or tag inside an undoable transaction.",
         "inputSchema": {
             "type": "object",
             "required": ["actor_identifier"],
             "properties": {
                 "actor_identifier": {"type": "string", "description": "Actor label, internal name, or tag match."},
+                "component": {"type": "string", "description": "Optional sub-component name to patch."},
                 "location": {"type": "array", "items": {"type": "number"}},
                 "rotation": {"type": "array", "items": {"type": "number"}},
                 "scale": {"type": "array", "items": {"type": "number"}},
@@ -398,6 +468,11 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
                 "target_world": {"type": "string", "enum": ["auto", "editor", "pie"], "default": "auto"},
             },
         },
+    },
+    {
+        "bridge_name": "runtime.live_coding_compile",
+        "description": "Trigger in-editor Live Coding hot compile for .cpp edits (if Live Coding is enabled in editor).",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "bridge_name": "runtime.read_log",
@@ -510,6 +585,9 @@ class UE427McpServer:
                 include_tangents=bool(args.get("include_tangents", False)),
             )
             return res, not res.get("ok", False)
+        if name == "ue_cli_generate_project_files":
+            res = generate_project_files(project_path=proj_arg, engine_root=eng_arg)
+            return res, not res.get("ok", False)
         if name == "ue_cli_launch_editor":
             res = launch_editor(
                 project_path=proj_arg,
@@ -522,6 +600,7 @@ class UE427McpServer:
                 project_path=proj_arg,
                 engine_root=eng_arg,
                 build=bool(args.get("build", True)),
+                regenerate_project_files=bool(args.get("regenerate_project_files", False)),
                 force_discard_dirty=bool(args.get("force_discard_dirty", False)),
                 wait_ready_sec=int(args.get("wait_ready_sec", 90)),
             )

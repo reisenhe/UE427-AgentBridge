@@ -551,6 +551,7 @@ def safe_restart_editor(
     project_path: str | None = None,
     engine_root: str | None = None,
     build: bool = True,
+    regenerate_project_files: bool = False,
     force_discard_dirty: bool = False,
     wait_ready_sec: int = 90,
 ) -> dict[str, Any]:
@@ -611,6 +612,13 @@ def safe_restart_editor(
             },
         }
 
+    regen_summary: dict[str, Any] | None = None
+    if regenerate_project_files:
+        regen_res = generate_project_files(project_path=str(project.uproject_path), engine_root=str(engine.root))
+        if not regen_res.get("ok"):
+            return regen_res
+        regen_summary = regen_res.get("data")
+
     build_summary: dict[str, Any] | None = None
     if build:
         build_res = build_editor(project_path=str(project.uproject_path), engine_root=str(engine.root))
@@ -626,9 +634,85 @@ def safe_restart_editor(
         "ok": True,
         "data": {
             "closed_pid": closed_pid,
+            "project_files": regen_summary,
             "build": build_summary,
             "launch": launch_res.get("data"),
         },
         "warnings": [],
         "error": None,
+    }
+
+
+def generate_project_files(
+    project_path: str | None = None,
+    engine_root: str | None = None,
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    """Run UnrealBuildTool -projectfiles to refresh .sln and .vcxproj after adding/removing C++ files."""
+    engine, project, err = _resolve_env(project_path, engine_root)
+    if err or engine is None or project is None:
+        return {"ok": False, "data": None, "warnings": [], "error": {"code": "ENV_ERROR", "message": err}}
+
+    if not engine.ubt_exe.is_file():
+        return {
+            "ok": False,
+            "data": None,
+            "warnings": [],
+            "error": {"code": "UBT_MISSING", "message": f"UnrealBuildTool.exe not found at {engine.ubt_exe}"},
+        }
+
+    log_dir = project.agent_bridge_dir / "Logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"genproj_{time.strftime('%Y%m%d_%H%M%S')}.log"
+
+    cmd = [
+        str(engine.ubt_exe),
+        "-projectfiles",
+        f"-project={project.uproject_path}",
+        "-game",
+        "-rocket",
+        "-progress",
+    ]
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(project.project_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "data": {"timeout_sec": timeout_sec},
+            "warnings": [],
+            "error": {"code": "GENPROJ_TIMEOUT", "message": f"GenerateProjectFiles timed out after {timeout_sec}s."},
+        }
+
+    duration = round(time.monotonic() - started, 2)
+    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    log_path.write_text(combined, encoding="utf-8")
+    prune_directory(log_dir, DEFAULT_LOGS_MAX_FILES, DEFAULT_LOGS_MAX_BYTES)
+    errors, warnings, total_errors, total_warnings = _extract_diagnostics(combined.splitlines())
+
+    ok = proc.returncode == 0
+    data: dict[str, Any] = {
+        "uproject_path": str(project.uproject_path),
+        "exit_code": proc.returncode,
+        "duration_sec": duration,
+        "error_count": total_errors,
+        "warning_count": total_warnings,
+        "log_path": str(log_path),
+    }
+    if not ok:
+        data["errors"] = errors if errors else [line.strip() for line in combined.splitlines()[-20:] if line.strip()]
+    return {
+        "ok": ok,
+        "data": data,
+        "warnings": warnings,
+        "error": None if ok else {"code": "GENPROJ_FAILED", "message": f"UnrealBuildTool -projectfiles exited with code {proc.returncode}."},
     }

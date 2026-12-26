@@ -42,11 +42,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--output", default=None)
     a.add_argument("--include-tangents", action="store_true")
 
+    cli_sub.add_parser("genproj", help="Refresh Visual Studio .sln/.vcxproj via UnrealBuildTool -projectfiles")
+
     l = cli_sub.add_parser("launch", help="Launch UE4Editor.exe and wait for AgentBridge")
     l.add_argument("--wait", type=int, default=90, help="Seconds to wait for Bridge session")
 
     r = cli_sub.add_parser("restart", help="Safely close editor (guarding dirty packages), build, and relaunch")
     r.add_argument("--no-build", action="store_true")
+    r.add_argument("--genproj", action="store_true", help="Also regenerate Visual Studio project files before build")
     r.add_argument("--force", action="store_true", help="Discard dirty packages if present")
     r.add_argument("--wait", type=int, default=90)
 
@@ -102,12 +105,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "include_tangents": args.include_tangents,
                 },
             )
+        elif action == "genproj":
+            res, is_err = server.execute_tool("ue_cli_generate_project_files", {})
         elif action == "launch":
             res, is_err = server.execute_tool("ue_cli_launch_editor", {"wait_ready_sec": args.wait})
         elif action == "restart":
             res, is_err = server.execute_tool(
                 "ue_cli_safe_restart_editor",
-                {"build": not args.no_build, "force_discard_dirty": args.force, "wait_ready_sec": args.wait},
+                {
+                    "build": not args.no_build,
+                    "regenerate_project_files": args.genproj,
+                    "force_discard_dirty": args.force,
+                    "wait_ready_sec": args.wait,
+                },
             )
         elif action == "prune":
             res, is_err = server.execute_tool(

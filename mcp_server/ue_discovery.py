@@ -32,6 +32,10 @@ class EngineInstallation:
     def run_uat(self) -> Path:
         return self.root / "Engine" / "Build" / "BatchFiles" / "RunUAT.bat"
 
+    @property
+    def ubt_exe(self) -> Path:
+        return self.root / "Engine" / "Binaries" / "DotNET" / "UnrealBuildTool.exe"
+
 
 @dataclass(frozen=True)
 class ProjectContext:

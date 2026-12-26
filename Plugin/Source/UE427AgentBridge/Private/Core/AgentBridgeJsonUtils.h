@@ -43,6 +43,12 @@ namespace AgentBridgeJsonUtils
 	/** 导出 UMaterialInstanceConstant 的覆盖参数。 */
 	TSharedRef<FJsonObject> ExportMaterialInstanceParameters(UMaterialInstanceConstant* MIC);
 
+	/** 列出 Actor、Blueprint（含 CDO 默认子组件与 SCS 节点）或 UClass 下的子组件精简列表。 */
+	TArray<TSharedPtr<FJsonValue>> ListSubComponents(UObject* RootObject);
+
+	/** 按名称查找 Actor / Blueprint / CDO 下的子组件（支持原生 Subobject 与 Blueprint SCS 模板）。 */
+	UActorComponent* FindSubComponentByName(UObject* RootObject, const FString& ComponentName, FString& OutError);
+
 	/**
 	 * 对目标 UObject（或其 Blueprint CDO）应用 JSON 属性补丁。
 	 * 自动调用 Modify / PreEditChange / PostEditChangeProperty；由调用方负责 FScopedTransaction。

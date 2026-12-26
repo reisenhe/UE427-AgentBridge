@@ -2,11 +2,16 @@
 
 #include "Core/AgentBridgeJsonUtils.h"
 
+#include "Components/ActorComponent.h"
+#include "Components/SceneComponent.h"
 #include "Curves/CurveFloat.h"
 #include "Curves/RichCurve.h"
 #include "Engine/Blueprint.h"
 #include "Engine/DataTable.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
 #include "Engine/Texture.h"
+#include "GameFramework/Actor.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
@@ -875,6 +880,207 @@ namespace AgentBridgeJsonUtils
 		return Out;
 	}
 
+	TArray<TSharedPtr<FJsonValue>> ListSubComponents(UObject* RootObject)
+	{
+		TArray<TSharedPtr<FJsonValue>> Result;
+		if (RootObject == nullptr)
+		{
+			return Result;
+		}
+
+		TSet<FString> SeenNames;
+		auto AddEntry = [&Result, &SeenNames](const FString& Name, const UActorComponent* Comp, const TCHAR* Source, const FString& AttachParent)
+		{
+			if (Comp == nullptr || Name.IsEmpty() || SeenNames.Contains(Name))
+			{
+				return;
+			}
+			SeenNames.Add(Name);
+			TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+			Item->SetStringField(TEXT("name"), Name);
+			Item->SetStringField(TEXT("class"), Comp->GetClass()->GetName());
+			Item->SetStringField(TEXT("source"), Source);
+			if (!AttachParent.IsEmpty())
+			{
+				Item->SetStringField(TEXT("parent"), AttachParent);
+			}
+			Result.Add(MakeShared<FJsonValueObject>(Item));
+		};
+
+		if (AActor* Actor = Cast<AActor>(RootObject))
+		{
+			TInlineComponentArray<UActorComponent*> Components;
+			Actor->GetComponents(Components);
+			for (UActorComponent* Comp : Components)
+			{
+				if (Comp == nullptr)
+				{
+					continue;
+				}
+				FString ParentName;
+				if (const USceneComponent* SceneComp = Cast<USceneComponent>(Comp))
+				{
+					if (const USceneComponent* Parent = SceneComp->GetAttachParent())
+					{
+						ParentName = Parent->GetName();
+					}
+				}
+				AddEntry(Comp->GetName(), Comp, TEXT("instance"), ParentName);
+			}
+			return Result;
+		}
+
+		UObject* CdoObj = nullptr;
+		if (UBlueprint* Blueprint = Cast<UBlueprint>(RootObject))
+		{
+			if (Blueprint->GeneratedClass != nullptr)
+			{
+				CdoObj = Blueprint->GeneratedClass->GetDefaultObject();
+			}
+			if (Blueprint->SimpleConstructionScript != nullptr)
+			{
+				for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
+				{
+					if (Node != nullptr && Node->ComponentTemplate != nullptr)
+					{
+						const FString VarName = Node->GetVariableName().ToString();
+						const FString ParentName = Node->ParentComponentOrVariableName.IsNone() ? FString() : Node->ParentComponentOrVariableName.ToString();
+						AddEntry(VarName, Node->ComponentTemplate, TEXT("scs"), ParentName);
+					}
+				}
+			}
+		}
+		else if (UClass* ClassObj = Cast<UClass>(RootObject))
+		{
+			CdoObj = ClassObj->GetDefaultObject();
+		}
+
+		if (AActor* CdoActor = Cast<AActor>(CdoObj))
+		{
+			TArray<UObject*> Subobjects;
+			CdoActor->GetDefaultSubobjects(Subobjects);
+			for (UObject* Sub : Subobjects)
+			{
+				if (UActorComponent* Comp = Cast<UActorComponent>(Sub))
+				{
+					FString ParentName;
+					if (const USceneComponent* SceneComp = Cast<USceneComponent>(Comp))
+					{
+						if (const USceneComponent* Parent = SceneComp->GetAttachParent())
+						{
+							ParentName = Parent->GetName();
+						}
+					}
+					AddEntry(Comp->GetName(), Comp, TEXT("native"), ParentName);
+				}
+			}
+		}
+
+		return Result;
+	}
+
+	UActorComponent* FindSubComponentByName(UObject* RootObject, const FString& ComponentName, FString& OutError)
+	{
+		if (RootObject == nullptr || ComponentName.IsEmpty())
+		{
+			OutError = TEXT("RootObject or component name is empty.");
+			return nullptr;
+		}
+
+		auto NameMatches = [&ComponentName](const FString& Candidate) -> bool
+		{
+			if (Candidate.Equals(ComponentName, ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+			if (Candidate.EndsWith(TEXT("_GEN_VARIABLE"), ESearchCase::IgnoreCase))
+			{
+				const FString Stripped = Candidate.LeftChop(13);
+				if (Stripped.Equals(ComponentName, ESearchCase::IgnoreCase))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+
+		if (AActor* Actor = Cast<AActor>(RootObject))
+		{
+			TInlineComponentArray<UActorComponent*> Components;
+			Actor->GetComponents(Components);
+			for (UActorComponent* Comp : Components)
+			{
+				if (Comp != nullptr && NameMatches(Comp->GetName()))
+				{
+					return Comp;
+				}
+			}
+			// 回退支持按 Actor 上指向组件的 UPROPERTY 名查找（如 FirstPersonCamera）
+			if (FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Actor->GetClass()->FindPropertyByName(FName(*ComponentName))))
+			{
+				if (UActorComponent* PropComp = Cast<UActorComponent>(ObjProp->GetObjectPropertyValue_InContainer(Actor)))
+				{
+					return PropComp;
+				}
+			}
+			OutError = FString::Printf(TEXT("Component '%s' not found on actor '%s'."), *ComponentName, *Actor->GetActorLabel());
+			return nullptr;
+		}
+
+		UObject* CdoObj = nullptr;
+		if (UBlueprint* Blueprint = Cast<UBlueprint>(RootObject))
+		{
+			if (Blueprint->SimpleConstructionScript != nullptr)
+			{
+				for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
+				{
+					if (Node == nullptr || Node->ComponentTemplate == nullptr)
+					{
+						continue;
+					}
+					if (NameMatches(Node->GetVariableName().ToString()) || NameMatches(Node->ComponentTemplate->GetName()))
+					{
+						return Node->ComponentTemplate;
+					}
+				}
+			}
+			if (Blueprint->GeneratedClass != nullptr)
+			{
+				CdoObj = Blueprint->GeneratedClass->GetDefaultObject();
+			}
+		}
+		else if (UClass* ClassObj = Cast<UClass>(RootObject))
+		{
+			CdoObj = ClassObj->GetDefaultObject();
+		}
+
+		if (AActor* CdoActor = Cast<AActor>(CdoObj))
+		{
+			TArray<UObject*> Subobjects;
+			CdoActor->GetDefaultSubobjects(Subobjects);
+			for (UObject* Sub : Subobjects)
+			{
+				if (UActorComponent* Comp = Cast<UActorComponent>(Sub))
+				{
+					if (NameMatches(Comp->GetName()))
+					{
+						return Comp;
+					}
+				}
+			}
+			if (FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(CdoActor->GetClass()->FindPropertyByName(FName(*ComponentName))))
+			{
+				if (UActorComponent* PropComp = Cast<UActorComponent>(ObjProp->GetObjectPropertyValue_InContainer(CdoActor)))
+				{
+					return PropComp;
+				}
+			}
+		}
+
+		OutError = FString::Printf(TEXT("Component '%s' not found on '%s'."), *ComponentName, *RootObject->GetName());
+		return nullptr;
+	}
+
 	bool PatchObjectProperties(
 		UObject* TargetObject,
 		const TSharedRef<FJsonObject>& PatchObject,
@@ -1023,6 +1229,15 @@ namespace AgentBridgeJsonUtils
 			}
 			FPropertyChangedEvent Event(Prop, EPropertyChangeType::ValueSet);
 			EditTarget->PostEditChangeProperty(Event);
+			if (USceneComponent* SceneComp = Cast<USceneComponent>(EditTarget))
+			{
+				if (Pair.Key.Equals(TEXT("RelativeLocation"), ESearchCase::IgnoreCase) ||
+					Pair.Key.Equals(TEXT("RelativeRotation"), ESearchCase::IgnoreCase) ||
+					Pair.Key.Equals(TEXT("RelativeScale3D"), ESearchCase::IgnoreCase))
+				{
+					SceneComp->UpdateComponentToWorld();
+				}
+			}
 			OutChangedFields.Add(Pair.Key);
 		}
 
