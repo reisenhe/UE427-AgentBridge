@@ -2,8 +2,8 @@
 
 面向 **Unreal Engine 4.27** 的轻量级、项目无关 AI 协同工具链：
 
-- **UE 4.27 Editor 插件（`Plugin/`）**：纯 UE 4.27 内置 C++ 模块，零引擎源码改动、绝不进入打包游戏。通过本机回环 HTTP + Session Token 提供资产观测、反射热调参（支持 `FRuntimeFloatCurve` 与 `Ctrl+Z` 撤销）、纯文本 JSON 快照、关卡 Actor 读写、多 ViewMode 视口截图、PIE 控制与环形日志读取，并开放宿主项目扩展注册接口。
-- **零依赖 Python MCP Server（`mcp_server/`）**：仅使用 Python 3.10+ 标准库实现标准 JSON-RPC 2.0 MCP Stdio 协议，内建离线 CLI（增量编译 `Build.bat`、`-NullRHI` 无头 Automation Test、离线资产审计 Commandlet），并在编辑器运行时自动同步在线工具表。
+- **UE 4.27 Editor 插件（`Plugin/`）**：纯 UE 4.27 内置 C++ 模块，零引擎源码改动、绝不进入打包游戏。通过本机回环 HTTP + Session Token 提供资产观测、反射热调参（支持 `FRuntimeFloatCurve` 与 `Ctrl+Z` 撤销）、纯文本 JSON 快照、关卡 Actor 读写、多 ViewMode 视口截图、多角度环绕拼图（`viewport.orbit_capture`）、异步 PIE 确定性动作与相机节奏预览（`e2e.start_preview` + 数值水印 Contact Sheet）、脏包状态检查/安全退出与环形日志读取，并开放宿主项目扩展注册接口。
+- **零依赖 Python MCP Server（`mcp_server/`）**：仅使用 Python 3.10+ 标准库实现标准 JSON-RPC 2.0 MCP Stdio 协议，内建离线 CLI（增量编译 `Build.bat`、受控启动/安全重启编辑器、`-NullRHI` 无头 Automation Test、离线资产审计与缓存清理），并在编辑器运行时自动同步在线工具表；若本机装有 `opencv-python` 则自动解锁可选短 `.mp4` 导出与 Before/After 对比拼图。
 - **Token 经济性设计**：分页、字段投影、紧凑曲线表示、截图/大快照自动落盘与超大输出自动转存，避免浪费上下文同时保证参数精确无损。
 
 ## 环境要求

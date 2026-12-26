@@ -42,6 +42,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--output", default=None)
     a.add_argument("--include-tangents", action="store_true")
 
+    l = cli_sub.add_parser("launch", help="Launch UE4Editor.exe and wait for AgentBridge")
+    l.add_argument("--wait", type=int, default=90, help="Seconds to wait for Bridge session")
+
+    r = cli_sub.add_parser("restart", help="Safely close editor (guarding dirty packages), build, and relaunch")
+    r.add_argument("--no-build", action="store_true")
+    r.add_argument("--force", action="store_true", help="Discard dirty packages if present")
+    r.add_argument("--wait", type=int, default=90)
+
     p = cli_sub.add_parser("prune", help="Prune temporary artifacts under Saved/AgentBridge")
     p.add_argument("--all", dest="clear_all", action="store_true", help="Remove all temporary captures/logs/outputs/snapshots/reports")
     p.add_argument("--dry-run", action="store_true", help="Preview what would be pruned without deleting")
@@ -93,6 +101,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "output_path": args.output,
                     "include_tangents": args.include_tangents,
                 },
+            )
+        elif action == "launch":
+            res, is_err = server.execute_tool("ue_cli_launch_editor", {"wait_ready_sec": args.wait})
+        elif action == "restart":
+            res, is_err = server.execute_tool(
+                "ue_cli_safe_restart_editor",
+                {"build": not args.no_build, "force_discard_dirty": args.force, "wait_ready_sec": args.wait},
             )
         elif action == "prune":
             res, is_err = server.execute_tool(

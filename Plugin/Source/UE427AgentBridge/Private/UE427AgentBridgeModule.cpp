@@ -2,6 +2,7 @@
 
 #include "IUE427AgentBridgeModule.h"
 
+#include "Core/AgentBridgeJobManager.h"
 #include "Core/AgentBridgeLogCapture.h"
 #include "Core/AgentBridgeRegistry.h"
 #include "Core/AgentBridgeServer.h"
@@ -10,6 +11,7 @@
 #include "Misc/CoreDelegates.h"
 #include "HAL/PlatformMisc.h"
 #include "Tools/AssetTools.h"
+#include "Tools/E2EPreviewTools.h"
 #include "Tools/LevelTools.h"
 #include "Tools/RuntimeTools.h"
 #include "Tools/ViewportTools.h"
@@ -22,13 +24,15 @@ public:
 	virtual void StartupModule() override
 	{
 		Registry = MakeUnique<FAgentBridgeRegistry>();
+		JobManager = MakeUnique<FAgentBridgeJobManager>();
 		LogCapture = MakeUnique<FAgentBridgeLogCapture>(2000);
-		Server = MakeUnique<FAgentBridgeServer>(*Registry);
+		Server = MakeUnique<FAgentBridgeServer>(*Registry, *JobManager);
 
 		// 注册内置通用工具
 		AgentBridgeAssetTools::RegisterTools(*Registry);
 		AgentBridgeLevelTools::RegisterTools(*Registry);
 		AgentBridgeViewportTools::RegisterTools(*Registry);
+		AgentBridgeE2EPreviewTools::RegisterTools(*Registry, *JobManager);
 		AgentBridgeRuntimeTools::RegisterTools(
 			*Registry,
 			*LogCapture,
@@ -60,6 +64,7 @@ public:
 
 	virtual void ShutdownModule() override
 	{
+		AgentBridgeE2EPreviewTools::ShutdownActiveSessions();
 		if (PostEngineInitHandle.IsValid())
 		{
 			FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);
@@ -75,6 +80,7 @@ public:
 			LogCapture->Detach();
 			LogCapture.Reset();
 		}
+		JobManager.Reset();
 		Registry.Reset();
 	}
 
@@ -118,6 +124,7 @@ private:
 
 	FDelegateHandle PostEngineInitHandle;
 	TUniquePtr<FAgentBridgeRegistry> Registry;
+	TUniquePtr<FAgentBridgeJobManager> JobManager;
 	TUniquePtr<FAgentBridgeLogCapture> LogCapture;
 	TUniquePtr<FAgentBridgeServer> Server;
 };

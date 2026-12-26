@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "HttpRouteHandle.h"
 
+class FAgentBridgeJobManager;
 class FAgentBridgeRegistry;
 class IHttpRouter;
 struct FAgentBridgeResult;
@@ -17,7 +18,7 @@ struct FHttpServerRequest;
 class FAgentBridgeServer
 {
 public:
-	explicit FAgentBridgeServer(FAgentBridgeRegistry& InRegistry);
+	FAgentBridgeServer(FAgentBridgeRegistry& InRegistry, FAgentBridgeJobManager& InJobManager);
 	~FAgentBridgeServer();
 
 	bool Start(uint32 PortRangeStart = 42700, uint32 PortRangeEnd = 42799);
@@ -39,6 +40,7 @@ private:
 	static FString GenerateSessionToken();
 
 	FAgentBridgeRegistry& Registry;
+	FAgentBridgeJobManager& JobManager;
 	TSharedPtr<IHttpRouter> HttpRouter;
 	TArray<FHttpRouteHandle> RouteHandles;
 	uint32 ListenPort = 0;

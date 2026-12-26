@@ -5,12 +5,22 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
 from typing import Any, TextIO
 
 from . import MCP_PROTOCOL_VERSION, __version__
 from .bridge_client import BridgeClientError, EditorBridgeClient
+from .media_composer import compose_before_after_image, encode_frames_to_mp4
 from .output_guard import apply_output_guard
-from .ue_cli import build_editor, get_env_info, prune_artifacts, run_audit_commandlet, run_automation_tests
+from .ue_cli import (
+    build_editor,
+    get_env_info,
+    launch_editor,
+    prune_artifacts,
+    run_audit_commandlet,
+    run_automation_tests,
+    safe_restart_editor,
+)
 from .ue_discovery import ProjectContext, resolve_project
 
 
@@ -72,6 +82,69 @@ OFFLINE_TOOLS: list[dict[str, Any]] = [
                 "output_path": {"type": "string"},
                 "include_tangents": {"type": "boolean", "default": False},
                 "project_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ue_cli_launch_editor",
+        "description": "Launch UE4Editor.exe for this project and wait until UE427AgentBridge is online and ready.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "wait_ready_sec": {"type": "integer", "default": 90},
+            },
+        },
+    },
+    {
+        "name": "ue_cli_safe_restart_editor",
+        "description": "Gracefully close UE4Editor (refusing if unsaved dirty maps/assets exist unless forced), optionally build Editor target, and relaunch until Bridge reconnects.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "build": {"type": "boolean", "default": True},
+                "force_discard_dirty": {"type": "boolean", "default": False},
+                "wait_ready_sec": {"type": "integer", "default": 90},
+            },
+        },
+    },
+    {
+        "name": "ue_e2e_run_preview",
+        "description": "Run a deterministic PIE action/camera preview, wait for completion, optionally encode MP4 video, and return compact motion telemetry + timestamped contact sheet path.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "duration_sec": {"type": "number", "default": 1.5, "minimum": 0.2, "maximum": 15},
+                "look_at_actor": {"type": "string", "description": "Optional actor label/name/tag to aim at when PIE starts."},
+                "actions": {
+                    "type": "array",
+                    "description": "Scheduled actions: {at, type: key_down|key_up|key_tap|look_at|look_delta|console, key/actor/yaw/pitch/command, hold_sec}.",
+                    "items": {"type": "object"},
+                },
+                "capture_fps": {"type": "number", "default": 6},
+                "max_sheet_frames": {"type": "integer", "default": 12},
+                "export_video": {"type": "boolean", "default": False, "description": "Also encode a short MP4 video (requires opencv-python)."},
+                "include_telemetry": {"type": "boolean", "default": True, "description": "Include raw 40Hz telemetry rows in addition to summary stats."},
+                "auto_stop_pie": {"type": "boolean", "default": True},
+                "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg"},
+                "quality": {"type": "integer", "default": 85},
+                "filename_prefix": {"type": "string", "default": "preview"},
+            },
+        },
+    },
+    {
+        "name": "ue_media_compare_images",
+        "description": "Stack two screenshots or contact sheets vertically with BEFORE/AFTER banners for direct visual diff.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["before_path", "after_path"],
+            "properties": {
+                "before_path": {"type": "string"},
+                "after_path": {"type": "string"},
+                "before_label": {"type": "string", "default": "BEFORE"},
+                "after_label": {"type": "string", "default": "AFTER"},
+                "output_path": {"type": "string"},
             },
         },
     },
@@ -280,6 +353,30 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "bridge_name": "viewport.orbit_capture",
+        "description": "Orbit the editor camera around target_actor or center and save a labeled multi-angle contact sheet image, restoring camera afterward.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_actor": {"type": "string"},
+                "center": {"type": "array", "items": {"type": "number"}},
+                "radius": {"type": "number"},
+                "pitch_deg": {"type": "number", "default": -20},
+                "count": {"type": "integer", "default": 6, "minimum": 2, "maximum": 8},
+                "angles_deg": {"type": "array", "items": {"type": "number"}},
+                "view_mode": {"type": "string", "default": "Lit"},
+                "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg"},
+                "quality": {"type": "integer", "default": 85},
+                "filename_prefix": {"type": "string"},
+            },
+        },
+    },
+    {
+        "bridge_name": "editor.get_dirty_state",
+        "description": "List unsaved dirty maps and content assets in the active UE 4.27 editor.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "bridge_name": "runtime.pie_control",
         "description": "Query, start, or stop Play In Editor (PIE).",
         "inputSchema": {
@@ -413,6 +510,33 @@ class UE427McpServer:
                 include_tangents=bool(args.get("include_tangents", False)),
             )
             return res, not res.get("ok", False)
+        if name == "ue_cli_launch_editor":
+            res = launch_editor(
+                project_path=proj_arg,
+                engine_root=eng_arg,
+                wait_ready_sec=int(args.get("wait_ready_sec", 90)),
+            )
+            return res, not res.get("ok", False)
+        if name == "ue_cli_safe_restart_editor":
+            res = safe_restart_editor(
+                project_path=proj_arg,
+                engine_root=eng_arg,
+                build=bool(args.get("build", True)),
+                force_discard_dirty=bool(args.get("force_discard_dirty", False)),
+                wait_ready_sec=int(args.get("wait_ready_sec", 90)),
+            )
+            return res, not res.get("ok", False)
+        if name == "ue_e2e_run_preview":
+            return self._run_e2e_preview(args)
+        if name == "ue_media_compare_images":
+            res = compose_before_after_image(
+                before_path=Path(str(args.get("before_path", ""))),
+                after_path=Path(str(args.get("after_path", ""))),
+                output_path=Path(str(args["output_path"])) if args.get("output_path") else None,
+                before_label=str(args.get("before_label", "BEFORE")),
+                after_label=str(args.get("after_label", "AFTER")),
+            )
+            return res, not res.get("ok", False)
         if name == "ue_cli_prune_artifacts":
             res = prune_artifacts(
                 project_path=proj_arg,
@@ -435,6 +559,59 @@ class UE427McpServer:
         if bridge_name is None:
             return {"ok": False, "error": {"code": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}}, True
         return self._call_bridge(bridge_name, args)
+
+    def _run_e2e_preview(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if self.project is None:
+            self.project = resolve_project(self.project_path)
+            self.client = EditorBridgeClient(self.project)
+
+        include_telemetry = bool(args.get("include_telemetry", True))
+        export_video = bool(args.get("export_video", False))
+        start_payload = {k: v for k, v in args.items() if k != "include_telemetry"}
+        try:
+            start_res = self.client.call_tool("e2e.start_preview", start_payload)
+            if not start_res.get("ok"):
+                return start_res, True
+            job_id = str((start_res.get("data") or {}).get("job_id", ""))
+            if not job_id:
+                return {"ok": False, "error": {"code": "MISSING_JOB_ID", "message": "e2e.start_preview did not return job_id."}}, True
+
+            duration = float(args.get("duration_sec", 1.5))
+            job_res = self.client.wait_for_job(job_id, timeout_sec=max(30.0, duration + 25.0))
+        except BridgeClientError as exc:
+            return {"ok": False, "data": None, "warnings": [], "error": {"code": exc.code, "message": exc.message}}, True
+
+        job_data = job_res.get("data") or {}
+        if not job_res.get("ok") or job_data.get("status") != "succeeded":
+            return {
+                "ok": False,
+                "data": job_data,
+                "warnings": job_data.get("warnings", []),
+                "error": job_data.get("error") or job_res.get("error") or {"code": "PREVIEW_FAILED", "message": "Preview job failed."},
+            }, True
+
+        result = dict(job_data.get("result") or {})
+        warnings = list(job_data.get("warnings") or [])
+
+        if export_video and result.get("video_frames_dir"):
+            frames_dir = Path(str(result["video_frames_dir"]))
+            sheet_path = result.get("contact_sheet_path")
+            mp4_name = (Path(str(sheet_path)).stem.replace("_sheet_", "_video_") + ".mp4") if sheet_path else f"{job_id}.mp4"
+            out_mp4 = frames_dir.parent / mp4_name
+            vid = encode_frames_to_mp4(frames_dir, out_mp4, fps=float(result.get("video_fps", 12.0)), cleanup_frames_dir=True)
+            result.pop("video_frames_dir", None)
+            if vid.get("ok"):
+                result["video_path"] = vid["video_path"]
+                result["video_mime_type"] = vid["mime_type"]
+                result["video_size_kb"] = vid["size_kb"]
+            else:
+                warnings.append(str(vid.get("error", "MP4 encoding failed.")))
+
+        if not include_telemetry:
+            result.pop("telemetry", None)
+            result.pop("telemetry_columns", None)
+
+        return {"ok": True, "data": result, "warnings": warnings, "error": None}, False
 
     def _call_bridge(self, bridge_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if self.project is None:

@@ -2,21 +2,16 @@
 
 #include "Tools/ViewportTools.h"
 
+#include "Core/AgentBridgeImageUtils.h"
 #include "Core/AgentBridgeJsonUtils.h"
 #include "Core/AgentBridgeRegistry.h"
 #include "Editor.h"
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
-#include "HAL/FileManager.h"
-#include "IImageWrapper.h"
-#include "IImageWrapperModule.h"
 #include "LevelEditorViewport.h"
 #include "Misc/DateTime.h"
-#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
-#include "Modules/ModuleManager.h"
-#include "RenderingThread.h"
 #include "UnrealClient.h"
 
 namespace AgentBridgeViewportTools
@@ -116,55 +111,7 @@ namespace AgentBridgeViewportTools
 			return false;
 		}
 
-		static void PruneCaptureDirectory(const FString& CaptureDir, int32 MaxFiles, int64 MaxTotalBytes)
-		{
-			struct FCaptureFileInfo
-			{
-				FString FullPath;
-				FDateTime ModTime;
-				int64 SizeBytes = 0;
-			};
-
-			TArray<FCaptureFileInfo> Files;
-			IFileManager& FileManager = IFileManager::Get();
-			FileManager.IterateDirectory(*CaptureDir, [&Files, &FileManager](const TCHAR* FilenameOrDir, bool bIsDirectory) -> bool
-			{
-				if (!bIsDirectory)
-				{
-					FCaptureFileInfo Info;
-					Info.FullPath = FilenameOrDir;
-					Info.ModTime = FileManager.GetTimeStamp(FilenameOrDir);
-					Info.SizeBytes = FileManager.FileSize(FilenameOrDir);
-					Files.Add(MoveTemp(Info));
-				}
-				return true;
-			});
-
-			// 新文件排前面，超出数量或总容量上限的旧文件自动删除
-			Files.Sort([](const FCaptureFileInfo& A, const FCaptureFileInfo& B)
-			{
-				return A.ModTime > B.ModTime;
-			});
-
-			int32 KeptCount = 0;
-			int64 KeptBytes = 0;
-			for (int32 i = 0; i < Files.Num(); ++i)
-			{
-				const bool bMustKeepNewest = (i == 0 && MaxFiles > 0);
-				const bool bWithinLimits = (KeptCount + 1 <= MaxFiles) && (KeptBytes + Files[i].SizeBytes <= MaxTotalBytes);
-				if (bMustKeepNewest || bWithinLimits)
-				{
-					++KeptCount;
-					KeptBytes += FMath::Max<int64>(0, Files[i].SizeBytes);
-				}
-				else
-				{
-					FileManager.Delete(*Files[i].FullPath, false, true, true);
-				}
-			}
-		}
-
-		static bool CaptureViewportToImage(
+		static bool CaptureViewportToImageFile(
 			FViewport* Viewport,
 			const FString& OutputPath,
 			EImageFormat ImageFormat,
@@ -173,63 +120,12 @@ namespace AgentBridgeViewportTools
 			int32& OutHeight,
 			FString& OutError)
 		{
-			if (Viewport == nullptr)
-			{
-				OutError = TEXT("Target FViewport is null.");
-				return false;
-			}
-
-			const FIntPoint Size = Viewport->GetSizeXY();
-			if (Size.X <= 0 || Size.Y <= 0)
-			{
-				OutError = TEXT("Target viewport has zero dimensions.");
-				return false;
-			}
-
-			Viewport->Draw(true);
-			FlushRenderingCommands();
-
 			TArray<FColor> Pixels;
-			FReadSurfaceDataFlags ReadFlags(RCM_UNorm, CubeFace_MAX);
-			ReadFlags.SetLinearToGamma(false);
-			if (!Viewport->ReadPixels(Pixels, ReadFlags) || Pixels.Num() != Size.X * Size.Y)
+			if (!AgentBridgeImageUtils::CaptureViewportPixels(Viewport, Pixels, OutWidth, OutHeight, OutError, true))
 			{
-				OutError = TEXT("FViewport::ReadPixels failed or returned unexpected pixel count.");
 				return false;
 			}
-
-			// 强制 Alpha=255，避免部分视口或 BufferVisualization 输出透明 PNG
-			for (FColor& Pixel : Pixels)
-			{
-				Pixel.A = 255;
-			}
-
-			IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
-			TSharedPtr<IImageWrapper> ImageWrapper = ImageWrapperModule.CreateImageWrapper(ImageFormat);
-			if (!ImageWrapper.IsValid() || !ImageWrapper->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), Size.X, Size.Y, ERGBFormat::BGRA, 8))
-			{
-				OutError = TEXT("IImageWrapper::SetRaw failed.");
-				return false;
-			}
-
-			const int32 CompressionArg = (ImageFormat == EImageFormat::JPEG) ? FMath::Clamp(Quality, 1, 100) : 0;
-			const TArray64<uint8>& Compressed = ImageWrapper->GetCompressed(CompressionArg);
-			if (Compressed.Num() == 0)
-			{
-				OutError = TEXT("IImageWrapper::GetCompressed returned empty buffer.");
-				return false;
-			}
-
-			IFileManager::Get().MakeDirectory(*FPaths::GetPath(OutputPath), true);
-			if (!FFileHelper::SaveArrayToFile(Compressed, *OutputPath))
-			{
-				OutError = FString::Printf(TEXT("Failed to save image file: %s"), *OutputPath);
-				return false;
-			}
-
-			OutWidth = Size.X;
-			OutHeight = Size.Y;
-			return true;
+			return AgentBridgeImageUtils::SavePixelsToImage(Pixels, OutWidth, OutHeight, OutputPath, ImageFormat, Quality, OutError);
 		}
 
 		static TArray<TSharedPtr<FJsonValue>> CollectNearbyActors(UWorld* World, const FVector& CameraLoc, int32 MaxCount)
@@ -267,6 +163,57 @@ namespace AgentBridgeViewportTools
 				Result.Add(MakeShared<FJsonValueObject>(Obj));
 			}
 			return Result;
+		}
+
+		static AActor* FindUniqueActorByIdentifier(UWorld* World, const FString& Identifier, FString& OutError)
+		{
+			if (World == nullptr || World->PersistentLevel == nullptr)
+			{
+				OutError = TEXT("No active editor world.");
+				return nullptr;
+			}
+			TArray<AActor*> Matches;
+			for (AActor* Actor : World->PersistentLevel->Actors)
+			{
+				if (!IsValid(Actor) || Actor->IsPendingKill())
+				{
+					continue;
+				}
+				if (Actor->GetActorLabel().Equals(Identifier, ESearchCase::IgnoreCase) ||
+					Actor->GetName().Equals(Identifier, ESearchCase::IgnoreCase))
+				{
+					Matches.Add(Actor);
+				}
+			}
+			if (Matches.Num() == 0)
+			{
+				for (AActor* Actor : World->PersistentLevel->Actors)
+				{
+					if (!IsValid(Actor) || Actor->IsPendingKill())
+					{
+						continue;
+					}
+					for (const FName& Tag : Actor->Tags)
+					{
+						if (Tag.ToString().Equals(Identifier, ESearchCase::IgnoreCase))
+						{
+							Matches.Add(Actor);
+							break;
+						}
+					}
+				}
+			}
+			if (Matches.Num() == 0)
+			{
+				OutError = FString::Printf(TEXT("No actor matched: %s"), *Identifier);
+				return nullptr;
+			}
+			if (Matches.Num() > 1)
+			{
+				OutError = FString::Printf(TEXT("Multiple actors matched '%s'; use a unique label or tag."), *Identifier);
+				return nullptr;
+			}
+			return Matches[0];
 		}
 
 		static FAgentBridgeResult HandleGetCamera(const TSharedRef<FJsonObject>& Params)
@@ -335,11 +282,11 @@ namespace AgentBridgeViewportTools
 				const FString FilePath = FPaths::Combine(CaptureDir, FString::Printf(TEXT("%s_pie_%s.%s"), *FilenamePrefix, *Stamp, *FileExt));
 				int32 W = 0, H = 0;
 				FString Err;
-				if (!CaptureViewportToImage(PieViewport, FilePath, ImageFormat, Quality, W, H, Err))
+				if (!CaptureViewportToImageFile(PieViewport, FilePath, ImageFormat, Quality, W, H, Err))
 				{
 					return FAgentBridgeResult::Fail(TEXT("CAPTURE_FAILED"), Err);
 				}
-				PruneCaptureDirectory(CaptureDir, 50, 100LL * 1024LL * 1024LL);
+				AgentBridgeImageUtils::PruneCaptureDirectory(CaptureDir);
 
 				TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
 				Item->SetStringField(TEXT("artifact_path"), FilePath);
@@ -363,7 +310,6 @@ namespace AgentBridgeViewportTools
 				return FAgentBridgeResult::Fail(TEXT("NO_VIEWPORT"), TEXT("No active editor viewport found."));
 			}
 
-			// 记录原始状态以便连拍后恢复
 			const EViewModeIndex OrigViewMode = Client->GetViewMode();
 			const FName OrigBufferMode = Client->CurrentBufferVisualizationMode;
 			const FVector OrigLocation = Client->GetViewLocation();
@@ -426,7 +372,7 @@ namespace AgentBridgeViewportTools
 				const FString FilePath = FPaths::Combine(CaptureDir, FString::Printf(TEXT("%s_%s_%s.%s"), *FilenamePrefix, *SafeMode, *Stamp, *FileExt));
 				int32 W = 0, H = 0;
 				FString Err;
-				if (!CaptureViewportToImage(Client->Viewport, FilePath, ImageFormat, Quality, W, H, Err))
+				if (!CaptureViewportToImageFile(Client->Viewport, FilePath, ImageFormat, Quality, W, H, Err))
 				{
 					Warnings.Add(Err);
 					continue;
@@ -441,12 +387,11 @@ namespace AgentBridgeViewportTools
 				Captures.Add(MakeShared<FJsonValueObject>(Item));
 			}
 
-			PruneCaptureDirectory(CaptureDir, 50, 100LL * 1024LL * 1024LL);
+			AgentBridgeImageUtils::PruneCaptureDirectory(CaptureDir);
 
 			const FVector CapturedLoc = Client->GetViewLocation();
 			const FRotator CapturedRot = Client->GetViewRotation();
 
-			// 恢复视口原始 ViewMode（相机若被显式传入且未要求恢复则保留，避免反复瞬移）
 			Client->SetViewMode(OrigViewMode);
 			if (OrigViewMode == VMI_VisualizeBuffer && !OrigBufferMode.IsNone())
 			{
@@ -484,6 +429,190 @@ namespace AgentBridgeViewportTools
 			Res.Warnings = MoveTemp(Warnings);
 			return Res;
 		}
+
+		static FAgentBridgeResult HandleOrbitCapture(const TSharedRef<FJsonObject>& Params)
+		{
+			if (GEditor == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NO_EDITOR"), TEXT("GEditor is unavailable."));
+			}
+			FLevelEditorViewportClient* Client = FindActivePerspectiveViewportClient();
+			if (Client == nullptr || Client->Viewport == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NO_VIEWPORT"), TEXT("No active editor viewport found."));
+			}
+
+			UWorld* World = GEditor->GetEditorWorldContext().World();
+			FVector Center = FVector::ZeroVector;
+			float DefaultRadius = 500.0f;
+			FString TargetLabel = TEXT("Point");
+
+			FString TargetActorId;
+			if (Params->TryGetStringField(TEXT("target_actor"), TargetActorId) && !TargetActorId.IsEmpty())
+			{
+				FString Err;
+				AActor* Target = FindUniqueActorByIdentifier(World, TargetActorId, Err);
+				if (Target == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("ACTOR_NOT_FOUND"), Err);
+				}
+				FVector Origin, Extent;
+				Target->GetActorBounds(false, Origin, Extent);
+				Center = Origin;
+				const float MaxExtent = FMath::Max(Extent.Size(), 80.0f);
+				DefaultRadius = FMath::Clamp(MaxExtent * 2.4f, 250.0f, 3000.0f);
+				TargetLabel = Target->GetActorLabel();
+			}
+			else if (Params->HasField(TEXT("center")))
+			{
+				if (!AgentBridgeJsonUtils::TryReadVector(Params->TryGetField(TEXT("center")), Center))
+				{
+					return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("center must be [x,y,z] or {x,y,z}."));
+				}
+			}
+			else
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("Provide target_actor or center."));
+			}
+
+			double RadiusNum = DefaultRadius;
+			Params->TryGetNumberField(TEXT("radius"), RadiusNum);
+			const float Radius = FMath::Clamp(static_cast<float>(RadiusNum), 80.0f, 15000.0f);
+
+			double PitchNum = -20.0;
+			Params->TryGetNumberField(TEXT("pitch_deg"), PitchNum);
+			const float PitchDeg = FMath::Clamp(static_cast<float>(PitchNum), -85.0f, 85.0f);
+
+			TArray<float> YawAngles;
+			const TArray<TSharedPtr<FJsonValue>>* AnglesArr = nullptr;
+			if (Params->TryGetArrayField(TEXT("angles_deg"), AnglesArr) && AnglesArr != nullptr && AnglesArr->Num() > 0)
+			{
+				for (const TSharedPtr<FJsonValue>& Val : *AnglesArr)
+				{
+					if (Val.IsValid() && Val->Type == EJson::Number && YawAngles.Num() < 8)
+					{
+						YawAngles.Add(static_cast<float>(Val->AsNumber()));
+					}
+				}
+			}
+			else
+			{
+				double CountNum = 6.0;
+				Params->TryGetNumberField(TEXT("count"), CountNum);
+				const int32 Count = FMath::Clamp(static_cast<int32>(CountNum), 2, 8);
+				for (int32 i = 0; i < Count; ++i)
+				{
+					YawAngles.Add(360.0f * static_cast<float>(i) / static_cast<float>(Count));
+				}
+			}
+
+			FString ViewModeStr = TEXT("Lit");
+			Params->TryGetStringField(TEXT("view_mode"), ViewModeStr);
+
+			FString FormatStr = TEXT("jpeg");
+			Params->TryGetStringField(TEXT("format"), FormatStr);
+			const bool bUsePng = FormatStr.Equals(TEXT("png"), ESearchCase::IgnoreCase);
+			const EImageFormat ImageFormat = bUsePng ? EImageFormat::PNG : EImageFormat::JPEG;
+			const FString FileExt = bUsePng ? TEXT("png") : TEXT("jpg");
+
+			int32 Quality = 85;
+			double QualityNum = 85.0;
+			if (Params->TryGetNumberField(TEXT("quality"), QualityNum))
+			{
+				Quality = FMath::Clamp(static_cast<int32>(QualityNum), 1, 100);
+			}
+
+			FString Prefix = TEXT("orbit_") + TargetLabel;
+			Params->TryGetStringField(TEXT("filename_prefix"), Prefix);
+			Prefix = FPaths::MakeValidFileName(Prefix);
+
+			const EViewModeIndex OrigViewMode = Client->GetViewMode();
+			const FName OrigBufferMode = Client->CurrentBufferVisualizationMode;
+			const FVector OrigLocation = Client->GetViewLocation();
+			const FRotator OrigRotation = Client->GetViewRotation();
+
+			ApplyRequestedViewMode(Client, ViewModeStr);
+
+			const int32 TileW = 480;
+			int32 TileH = 270;
+			TArray<FAgentBridgeImageTile> Tiles;
+			TArray<FString> Warnings;
+
+			for (const float YawDeg : YawAngles)
+			{
+				const FRotator CamRot(PitchDeg, YawDeg, 0.0f);
+				const FVector CamLoc = Center - CamRot.Vector() * Radius;
+				Client->SetViewLocation(CamLoc);
+				Client->SetViewRotation((Center - CamLoc).Rotation());
+
+				TArray<FColor> RawPixels;
+				int32 RawW = 0, RawH = 0;
+				FString Err;
+				if (!AgentBridgeImageUtils::CaptureViewportPixels(Client->Viewport, RawPixels, RawW, RawH, Err, true))
+				{
+					Warnings.Add(Err);
+					continue;
+				}
+
+				if (Tiles.Num() == 0 && RawW > 0 && RawH > 0)
+				{
+					TileH = FMath::Clamp(FMath::RoundToInt(static_cast<float>(TileW) * static_cast<float>(RawH) / static_cast<float>(RawW)), 180, 480);
+				}
+
+				FAgentBridgeImageTile& Tile = Tiles.Emplace_GetRef();
+				Tile.Width = TileW;
+				Tile.Height = TileH;
+				Tile.Label = FString::Printf(TEXT("YAW %d | P %d | %s"), FMath::RoundToInt(YawDeg), FMath::RoundToInt(PitchDeg), *ViewModeStr.ToUpper());
+				AgentBridgeImageUtils::ResizePixels(RawPixels, RawW, RawH, TileW, TileH, Tile.Pixels);
+			}
+
+			// 恢复原始视口相机与渲染模式
+			Client->SetViewLocation(OrigLocation);
+			Client->SetViewRotation(OrigRotation);
+			Client->SetViewMode(OrigViewMode);
+			if (OrigViewMode == VMI_VisualizeBuffer && !OrigBufferMode.IsNone())
+			{
+				Client->ChangeBufferVisualizationMode(OrigBufferMode);
+			}
+			Client->Invalidate();
+
+			if (Tiles.Num() == 0)
+			{
+				return FAgentBridgeResult::Fail(TEXT("ORBIT_CAPTURE_FAILED"), Warnings.Num() > 0 ? Warnings[0] : TEXT("No orbit frames captured."));
+			}
+
+			const int32 Columns = Tiles.Num() <= 4 ? 2 : (Tiles.Num() <= 6 ? 3 : 4);
+			TArray<FColor> SheetPixels;
+			int32 SheetW = 0, SheetH = 0;
+			if (!AgentBridgeImageUtils::ComposeContactSheet(Tiles, Columns, SheetPixels, SheetW, SheetH))
+			{
+				return FAgentBridgeResult::Fail(TEXT("COMPOSE_FAILED"), TEXT("Failed to compose orbit contact sheet."));
+			}
+
+			const FString CaptureDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentBridge"), TEXT("Captures")));
+			const FString Stamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+			const FString OutputPath = FPaths::Combine(CaptureDir, FString::Printf(TEXT("%s_%s.%s"), *Prefix, *Stamp, *FileExt));
+			FString SaveErr;
+			if (!AgentBridgeImageUtils::SavePixelsToImage(SheetPixels, SheetW, SheetH, OutputPath, ImageFormat, Quality, SaveErr))
+			{
+				return FAgentBridgeResult::Fail(TEXT("SAVE_FAILED"), SaveErr);
+			}
+			AgentBridgeImageUtils::PruneCaptureDirectory(CaptureDir);
+
+			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+			Data->SetStringField(TEXT("contact_sheet_path"), OutputPath);
+			Data->SetStringField(TEXT("mime_type"), bUsePng ? TEXT("image/png") : TEXT("image/jpeg"));
+			Data->SetStringField(TEXT("target"), TargetLabel);
+			Data->SetArrayField(TEXT("center"), AgentBridgeJsonUtils::MakeVectorArray(Center));
+			Data->SetNumberField(TEXT("radius"), FMath::RoundToDouble(Radius));
+			Data->SetNumberField(TEXT("views"), Tiles.Num());
+			Data->SetNumberField(TEXT("width"), SheetW);
+			Data->SetNumberField(TEXT("height"), SheetH);
+
+			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data);
+			Res.Warnings = MoveTemp(Warnings);
+			return Res;
+		}
 	} // namespace Internal
 
 	void RegisterTools(FAgentBridgeRegistry& Registry)
@@ -509,5 +638,16 @@ namespace AgentBridgeViewportTools
 				TEXT("{\"type\":\"object\",\"properties\":{\"view_modes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\",\"enum\":[\"jpeg\",\"png\"],\"default\":\"jpeg\"},\"quality\":{\"type\":\"integer\",\"default\":85,\"minimum\":1,\"maximum\":100},\"camera_location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"camera_rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"restore_camera\":{\"type\":\"boolean\",\"default\":false},\"filename_prefix\":{\"type\":\"string\",\"default\":\"viewport\"},\"include_visible_actors\":{\"type\":\"boolean\",\"default\":false}}}")
 			},
 			&Internal::HandleCapture));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("viewport.orbit_capture")),
+				TEXT("viewport"),
+				TEXT("Orbit the editor camera around target_actor or center and save a labeled multi-angle contact sheet image, restoring camera afterward."),
+				EAgentBridgePermission::Read,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"properties\":{\"target_actor\":{\"type\":\"string\"},\"center\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"radius\":{\"type\":\"number\"},\"pitch_deg\":{\"type\":\"number\",\"default\":-20},\"count\":{\"type\":\"integer\",\"default\":6,\"minimum\":2,\"maximum\":8},\"angles_deg\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"view_mode\":{\"type\":\"string\",\"default\":\"Lit\"},\"format\":{\"type\":\"string\",\"enum\":[\"jpeg\",\"png\"],\"default\":\"jpeg\"},\"quality\":{\"type\":\"integer\",\"default\":85},\"filename_prefix\":{\"type\":\"string\"}}}")
+			},
+			&Internal::HandleOrbitCapture));
 	}
 }

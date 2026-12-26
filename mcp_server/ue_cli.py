@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from .bridge_client import BridgeClientError, EditorBridgeClient
 from .retention import (
     DEFAULT_LOGS_MAX_BYTES,
     DEFAULT_LOGS_MAX_FILES,
@@ -19,7 +21,15 @@ from .retention import (
     prune_agent_bridge_root,
     prune_directory,
 )
-from .ue_discovery import EngineInstallation, ProjectContext, find_ue427_root, is_ue4_editor_running, read_active_session, resolve_project
+from .ue_discovery import (
+    EngineInstallation,
+    ProjectContext,
+    find_ue427_root,
+    is_pid_alive,
+    is_ue4_editor_running,
+    read_active_session,
+    resolve_project,
+)
 
 ERROR_LINE_RE = re.compile(
     r"(?:^|\s)(?:fatal\s+)?error(?:\s+[A-Z]+\d+)?\s*:|unresolved external symbol|Build failed|PackagingResults:\s*Error|LogAutomationController:\s*Error",
@@ -433,3 +443,192 @@ def prune_artifacts(
             "error": {"code": "ENV_ERROR", "message": "UE4 .uproject not found. Pass project_path or set UE427_PROJECT."},
         }
     return prune_agent_bridge_root(project.agent_bridge_dir, clear_all=clear_all, dry_run=dry_run)
+
+
+def launch_editor(
+    project_path: str | None = None,
+    engine_root: str | None = None,
+    wait_ready_sec: int = 90,
+) -> dict[str, Any]:
+    """Launch UE4Editor.exe for the project and optionally wait until UE427AgentBridge session is live."""
+    engine, project, err = _resolve_env(project_path, engine_root)
+    if err or engine is None or project is None:
+        return {"ok": False, "data": None, "warnings": [], "error": {"code": "ENV_ERROR", "message": err}}
+
+    existing = read_active_session(project)
+    if existing is not None:
+        return {
+            "ok": True,
+            "data": {
+                "already_running": True,
+                "pid": existing.get("pid"),
+                "port": existing.get("port"),
+                "project_name": existing.get("project_name"),
+            },
+            "warnings": [],
+            "error": None,
+        }
+
+    if not engine.editor_exe.is_file():
+        return {
+            "ok": False,
+            "data": None,
+            "warnings": [],
+            "error": {"code": "EDITOR_EXE_MISSING", "message": f"UE4Editor.exe not found at {engine.editor_exe}"},
+        }
+
+    creation_flags = 0
+    if os.name == "nt":
+        CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+        creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            [str(engine.editor_exe), str(project.uproject_path)],
+            cwd=str(project.project_dir),
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+    except OSError:
+        fallback_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            [str(engine.editor_exe), str(project.uproject_path)],
+            cwd=str(project.project_dir),
+            creationflags=fallback_flags,
+            close_fds=True,
+        )
+
+    if wait_ready_sec <= 0:
+        return {
+            "ok": True,
+            "data": {"launched": True, "pid": proc.pid, "bridge_ready": False},
+            "warnings": [],
+            "error": None,
+        }
+
+    client = EditorBridgeClient(project, timeout_sec=3.0)
+    deadline = time.monotonic() + wait_ready_sec
+    while time.monotonic() < deadline:
+        if not is_pid_alive(proc.pid):
+            return {
+                "ok": False,
+                "data": {"pid": proc.pid, "duration_sec": round(time.monotonic() - started, 2)},
+                "warnings": [],
+                "error": {"code": "EDITOR_EXITED_EARLY", "message": "UE4Editor.exe exited before AgentBridge came online."},
+            }
+        session = read_active_session(project)
+        if session is not None:
+            try:
+                health = client.health()
+                if health.get("ok"):
+                    return {
+                        "ok": True,
+                        "data": {
+                            "launched": True,
+                            "bridge_ready": True,
+                            "pid": session.get("pid"),
+                            "port": session.get("port"),
+                            "project_name": session.get("project_name"),
+                            "duration_sec": round(time.monotonic() - started, 2),
+                        },
+                        "warnings": [],
+                        "error": None,
+                    }
+            except BridgeClientError:
+                pass
+        time.sleep(0.5)
+
+    return {
+        "ok": False,
+        "data": {"launched": True, "pid": proc.pid, "bridge_ready": False, "duration_sec": round(time.monotonic() - started, 2)},
+        "warnings": [],
+        "error": {"code": "LAUNCH_TIMEOUT", "message": f"UE4Editor launched (pid={proc.pid}), but AgentBridge did not respond within {wait_ready_sec}s."},
+    }
+
+
+def safe_restart_editor(
+    project_path: str | None = None,
+    engine_root: str | None = None,
+    build: bool = True,
+    force_discard_dirty: bool = False,
+    wait_ready_sec: int = 90,
+) -> dict[str, Any]:
+    """Safely close editor (refusing if dirty packages exist unless forced), optionally build, and relaunch."""
+    engine, project, err = _resolve_env(project_path, engine_root)
+    if err or engine is None or project is None:
+        return {"ok": False, "data": None, "warnings": [], "error": {"code": "ENV_ERROR", "message": err}}
+
+    session = read_active_session(project)
+    closed_pid: int | None = None
+    if session is not None:
+        client = EditorBridgeClient(project, timeout_sec=10.0)
+        if not force_discard_dirty:
+            try:
+                dirty_resp = client.call_tool("editor.get_dirty_state", {})
+                dirty_data = dirty_resp.get("data") or {}
+                if dirty_resp.get("ok") and dirty_data.get("has_dirty_packages"):
+                    return {
+                        "ok": False,
+                        "data": dirty_data,
+                        "warnings": [],
+                        "error": {
+                            "code": "DIRTY_PACKAGES",
+                            "message": "Refusing restart: editor has unsaved dirty maps/assets. Save first or pass force_discard_dirty=true.",
+                        },
+                    }
+            except BridgeClientError as exc:
+                return {"ok": False, "data": None, "warnings": [], "error": {"code": exc.code, "message": exc.message}}
+
+        closed_pid = int(session.get("pid", 0) or 0)
+        try:
+            shut = client.call_tool("editor.request_shutdown", {"force": force_discard_dirty})
+            if not shut.get("ok"):
+                return shut
+        except BridgeClientError as exc:
+            return {"ok": False, "data": None, "warnings": [], "error": {"code": exc.code, "message": exc.message}}
+
+        exit_deadline = time.monotonic() + 25.0
+        while time.monotonic() < exit_deadline:
+            if (closed_pid <= 0 or not is_pid_alive(closed_pid)) and not is_ue4_editor_running():
+                break
+            time.sleep(0.4)
+        if (closed_pid > 0 and is_pid_alive(closed_pid)) or is_ue4_editor_running():
+            return {
+                "ok": False,
+                "data": {"pid": closed_pid},
+                "warnings": [],
+                "error": {"code": "SHUTDOWN_TIMEOUT", "message": "UE4Editor.exe did not exit within 25s (maybe waiting on an unsaved dialog)."},
+            }
+    elif is_ue4_editor_running():
+        return {
+            "ok": False,
+            "data": {"ue4_editor_running": True},
+            "warnings": [],
+            "error": {
+                "code": "UNMANAGED_EDITOR_RUNNING",
+                "message": "An UE4Editor.exe process is running without an active AgentBridge session for this project; close it manually first.",
+            },
+        }
+
+    build_summary: dict[str, Any] | None = None
+    if build:
+        build_res = build_editor(project_path=str(project.uproject_path), engine_root=str(engine.root))
+        if not build_res.get("ok"):
+            return build_res
+        build_summary = build_res.get("data")
+
+    launch_res = launch_editor(project_path=str(project.uproject_path), engine_root=str(engine.root), wait_ready_sec=wait_ready_sec)
+    if not launch_res.get("ok"):
+        return launch_res
+
+    return {
+        "ok": True,
+        "data": {
+            "closed_pid": closed_pid,
+            "build": build_summary,
+            "launch": launch_res.get("data"),
+        },
+        "warnings": [],
+        "error": None,
+    }

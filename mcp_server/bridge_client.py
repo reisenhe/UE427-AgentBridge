@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -83,3 +84,19 @@ class EditorBridgeClient:
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._request("POST", f"/v1/tools/{tool_name}", body=arguments or {}, require_auth=True)
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/jobs/{job_id}", require_auth=True)
+
+    def wait_for_job(self, job_id: str, timeout_sec: float = 45.0, poll_interval_sec: float = 0.25) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            resp = self.get_job(job_id)
+            if not resp.get("ok"):
+                return resp
+            data = resp.get("data") or {}
+            status = data.get("status")
+            if status in ("succeeded", "failed"):
+                return resp
+            time.sleep(poll_interval_sec)
+        raise BridgeClientError("JOB_TIMEOUT", f"Timed out after {timeout_sec}s waiting for job {job_id}.")

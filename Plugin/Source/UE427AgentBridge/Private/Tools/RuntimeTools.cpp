@@ -4,9 +4,12 @@
 
 #include "Core/AgentBridgeLogCapture.h"
 #include "Core/AgentBridgeRegistry.h"
+#include "Containers/Ticker.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "FileHelpers.h"
+#include "HAL/PlatformMisc.h"
 #include "IAssetViewport.h"
 #include "LevelEditor.h"
 #include "Misc/App.h"
@@ -281,6 +284,98 @@ namespace AgentBridgeRuntimeTools
 				TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
 				Data->SetNumberField(TEXT("returned"), Lines.Num());
 				Data->SetArrayField(TEXT("lines"), Lines);
+				return FAgentBridgeResult::Success(Data);
+			}));
+
+		// editor.get_dirty_state
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("editor.get_dirty_state")),
+				TEXT("system"),
+				TEXT("List unsaved dirty maps and content assets in the active UE 4.27 editor."),
+				EAgentBridgePermission::Read,
+				EAgentBridgeContext::Any,
+				TEXT("{\"type\":\"object\",\"properties\":{}}")
+			},
+			[](const TSharedRef<FJsonObject>&) -> FAgentBridgeResult
+			{
+				TArray<UPackage*> DirtyWorlds;
+				TArray<UPackage*> DirtyContent;
+				FEditorFileUtils::GetDirtyWorldPackages(DirtyWorlds);
+				FEditorFileUtils::GetDirtyContentPackages(DirtyContent);
+
+				TArray<TSharedPtr<FJsonValue>> MapNames;
+				for (UPackage* Pkg : DirtyWorlds)
+				{
+					if (Pkg != nullptr)
+					{
+						MapNames.Add(MakeShared<FJsonValueString>(Pkg->GetName()));
+					}
+				}
+				TArray<TSharedPtr<FJsonValue>> AssetNames;
+				for (UPackage* Pkg : DirtyContent)
+				{
+					if (Pkg != nullptr)
+					{
+						AssetNames.Add(MakeShared<FJsonValueString>(Pkg->GetName()));
+					}
+				}
+
+				TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+				Data->SetBoolField(TEXT("has_dirty_packages"), (MapNames.Num() + AssetNames.Num()) > 0);
+				Data->SetNumberField(TEXT("dirty_map_count"), MapNames.Num());
+				Data->SetNumberField(TEXT("dirty_asset_count"), AssetNames.Num());
+				Data->SetArrayField(TEXT("dirty_maps"), MapNames);
+				Data->SetArrayField(TEXT("dirty_assets"), AssetNames);
+				return FAgentBridgeResult::Success(Data);
+			}));
+
+		// editor.request_shutdown
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("editor.request_shutdown")),
+				TEXT("system"),
+				TEXT("Gracefully close UE4Editor if there are no unsaved dirty packages (or when force=true)."),
+				EAgentBridgePermission::Exec,
+				EAgentBridgeContext::Any,
+				TEXT("{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\",\"default\":false}}}")
+			},
+			[](const TSharedRef<FJsonObject>& Params) -> FAgentBridgeResult
+			{
+				bool bForce = false;
+				Params->TryGetBoolField(TEXT("force"), bForce);
+
+				if (!bForce)
+				{
+					TArray<UPackage*> DirtyWorlds;
+					TArray<UPackage*> DirtyContent;
+					FEditorFileUtils::GetDirtyWorldPackages(DirtyWorlds);
+					FEditorFileUtils::GetDirtyContentPackages(DirtyContent);
+					if (DirtyWorlds.Num() > 0 || DirtyContent.Num() > 0)
+					{
+						FString List;
+						for (UPackage* Pkg : DirtyWorlds) { if (Pkg) { List += Pkg->GetName() + TEXT(", "); } }
+						for (UPackage* Pkg : DirtyContent) { if (Pkg) { List += Pkg->GetName() + TEXT(", "); } }
+						return FAgentBridgeResult::Fail(
+							TEXT("DIRTY_PACKAGES"),
+							FString::Printf(TEXT("Refusing shutdown due to %d unsaved dirty package(s): %sSave first or pass force=true."), DirtyWorlds.Num() + DirtyContent.Num(), *List));
+					}
+				}
+
+				// 延后 150ms 退出，确保当前 HTTP JSON 响应先完整发送回客户端
+				FTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float) -> bool
+				{
+					if (GEditor != nullptr && GEditor->IsPlaySessionInProgress())
+					{
+						GEditor->RequestEndPlayMap();
+					}
+					FPlatformMisc::RequestExit(false);
+					return false;
+				}), 0.15f);
+
+				TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+				Data->SetBoolField(TEXT("shutdown_requested"), true);
+				Data->SetBoolField(TEXT("forced"), bForce);
 				return FAgentBridgeResult::Success(Data);
 			}));
 	}

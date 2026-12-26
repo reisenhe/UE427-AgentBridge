@@ -20,7 +20,8 @@
 
 - `GET /v1/health`：返回服务活跃状态与协议版本（不泄露敏感信息）。
 - `GET /v1/capabilities`（需鉴权）：返回项目摘要与所有已注册工具定义（名称、分类、权限、上下文、参数 JSON Schema）。
-- `POST /v1/tools/{tool_name}`（需鉴权）：传入 JSON 对象参数，在 UE GameThread 同步执行工具（或提交短时异步任务）。
+- `GET /v1/jobs/{job_id}`（需鉴权）：查询异步任务（如 PIE 动作与相机节奏预览）进度、摘要与产物路径。
+- `POST /v1/tools/{tool_name}`（需鉴权）：传入 JSON 对象参数，在 UE GameThread 同步执行工具（或提交异步任务返回 `job_id`）。
 
 ### 统一响应信封
 

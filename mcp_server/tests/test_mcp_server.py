@@ -90,6 +90,23 @@ class MockBridgeServerTests(unittest.TestCase):
                         },
                     )
                     return
+                if self.path == "/v1/jobs/job_0001":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "data": {
+                                "job_id": "job_0001",
+                                "status": "succeeded",
+                                "result": {
+                                    "contact_sheet_path": "demo_sheet.jpg",
+                                    "summary": {"max_speed_2d": 1650},
+                                    "telemetry": [[0, 0, 0, 0, 0, 0, 0, 90]],
+                                },
+                            },
+                        },
+                    )
+                    return
                 self._send_json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": self.path}})
 
             def do_POST(self) -> None:
@@ -98,6 +115,9 @@ class MockBridgeServerTests(unittest.TestCase):
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path == "/v1/tools/e2e.start_preview":
+                    self._send_json(200, {"ok": True, "data": {"job_id": "job_0001", "status": "running"}})
+                    return
                 self._send_json(200, {"ok": True, "data": {"echo_path": self.path, "args": body}})
 
             def _send_json(self, code: int, payload: dict) -> None:
@@ -168,6 +188,14 @@ class MockBridgeServerTests(unittest.TestCase):
         parsed = json.loads(stdout.getvalue().strip())
         self.assertEqual(parsed["id"], 9)
         self.assertEqual(parsed["result"], {})
+
+    def test_e2e_preview_job_polling_and_telemetry_toggle(self) -> None:
+        server = UE427McpServer(project_path=str(self.project.uproject_path))
+        res, is_err = server.execute_tool("ue_e2e_run_preview", {"duration_sec": 0.5, "include_telemetry": False})
+        self.assertFalse(is_err)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["contact_sheet_path"], "demo_sheet.jpg")
+        self.assertNotIn("telemetry", res["data"])
 
 
 class RetentionTests(unittest.TestCase):

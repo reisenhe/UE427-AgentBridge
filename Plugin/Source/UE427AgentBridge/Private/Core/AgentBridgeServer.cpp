@@ -2,6 +2,7 @@
 
 #include "Core/AgentBridgeServer.h"
 
+#include "Core/AgentBridgeJobManager.h"
 #include "Core/AgentBridgeRegistry.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
@@ -33,8 +34,9 @@ namespace AgentBridgeServerConstants
 	static const FString ProtocolVersion(TEXT("1.0"));
 }
 
-FAgentBridgeServer::FAgentBridgeServer(FAgentBridgeRegistry& InRegistry)
+FAgentBridgeServer::FAgentBridgeServer(FAgentBridgeRegistry& InRegistry, FAgentBridgeJobManager& InJobManager)
 	: Registry(InRegistry)
+	, JobManager(InJobManager)
 {
 }
 
@@ -300,6 +302,39 @@ bool FAgentBridgeServer::Start(uint32 PortRangeStart, uint32 PortRangeEnd)
 			Data->SetArrayField(TEXT("tools"), Registry.BuildCapabilitiesJson());
 			const FAgentBridgeResult Res = FAgentBridgeResult::Success(Data);
 			OnComplete(FHttpServerResponse::Create(SerializeCompactJson(BuildEnvelope(Res, TEXT("capabilities"), 0.0)), TEXT("application/json")));
+			return true;
+		}));
+
+	// GET /v1/jobs/:job_id
+	RouteHandles.Add(HttpRouter->BindRoute(
+		FHttpPath(TEXT("/v1/jobs/:job_id")),
+		EHttpServerRequestVerbs::VERB_GET,
+		[this](const FHttpServerRequest& Request, const FHttpResultCallback& OnComplete) -> bool
+		{
+			FString ErrCode, ErrMsg;
+			if (!ValidateRequestSecurity(Request, true, ErrCode, ErrMsg))
+			{
+				const FAgentBridgeResult FailRes = FAgentBridgeResult::Fail(ErrCode, ErrMsg);
+				TUniquePtr<FHttpServerResponse> Resp = FHttpServerResponse::Create(SerializeCompactJson(BuildEnvelope(FailRes, TEXT("jobs"), 0.0)), TEXT("application/json"));
+				Resp->Code = EHttpServerResponseCodes::Denied;
+				OnComplete(MoveTemp(Resp));
+				return true;
+			}
+
+			const FString* JobIdPtr = Request.PathParams.Find(TEXT("job_id"));
+			const FString JobId = JobIdPtr ? *JobIdPtr : FString();
+			const TSharedPtr<FJsonObject> JobObj = JobManager.BuildJobJson(JobId);
+			if (!JobObj.IsValid())
+			{
+				const FAgentBridgeResult FailRes = FAgentBridgeResult::Fail(TEXT("JOB_NOT_FOUND"), FString::Printf(TEXT("Job not found: %s"), *JobId));
+				TUniquePtr<FHttpServerResponse> Resp = FHttpServerResponse::Create(SerializeCompactJson(BuildEnvelope(FailRes, TEXT("jobs"), 0.0)), TEXT("application/json"));
+				Resp->Code = EHttpServerResponseCodes::NotFound;
+				OnComplete(MoveTemp(Resp));
+				return true;
+			}
+
+			const FAgentBridgeResult Res = FAgentBridgeResult::Success(JobObj.ToSharedRef());
+			OnComplete(FHttpServerResponse::Create(SerializeCompactJson(BuildEnvelope(Res, TEXT("jobs"), 0.0)), TEXT("application/json")));
 			return true;
 		}));
 
