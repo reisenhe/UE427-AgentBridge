@@ -245,6 +245,38 @@ namespace AgentBridgeLevelTools
 				}
 			}
 
+			const TSharedPtr<FJsonObject>* CompPropsObj = nullptr;
+			if (Params->TryGetObjectField(TEXT("component_properties"), CompPropsObj) && CompPropsObj != nullptr && CompPropsObj->IsValid())
+			{
+				FString ComponentName;
+				Params->TryGetStringField(TEXT("component"), ComponentName);
+				UActorComponent* TargetComp = nullptr;
+				if (!ComponentName.IsEmpty())
+				{
+					FString CompErr;
+					TargetComp = AgentBridgeJsonUtils::FindSubComponentByName(Spawned, ComponentName, CompErr);
+					if (TargetComp == nullptr)
+					{
+						return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), CompErr);
+					}
+				}
+				else
+				{
+					TargetComp = Spawned->GetRootComponent();
+				}
+				if (TargetComp == nullptr)
+				{
+					return FAgentBridgeResult::Fail(TEXT("COMPONENT_NOT_FOUND"), TEXT("Spawned actor has no RootComponent for component_properties."));
+				}
+				FString PatchErr;
+				if (!AgentBridgeJsonUtils::PatchObjectProperties(TargetComp, CompPropsObj->ToSharedRef(), ChangedFields, Warnings, PatchErr))
+				{
+					return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
+				}
+			}
+
+			Spawned->ReregisterAllComponents();
+			Spawned->PostEditMove(true);
 			Spawned->MarkPackageDirty();
 			TSharedRef<FJsonObject> Data = BuildActorSummary(Spawned, true, true);
 			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("spawn_actor"));
@@ -483,6 +515,95 @@ namespace AgentBridgeLevelTools
 			Res.Warnings = MoveTemp(Warnings);
 			return Res;
 		}
+
+		static FAgentBridgeResult HandleDeleteActor(const TSharedRef<FJsonObject>& Params)
+		{
+			FString WorldErr;
+			UWorld* World = GetEditorWorld(WorldErr);
+			if (World == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("NO_EDITOR_WORLD"), WorldErr);
+			}
+
+			TArray<FString> Identifiers;
+			FString SingleId;
+			if (Params->TryGetStringField(TEXT("actor_identifier"), SingleId) && !SingleId.IsEmpty())
+			{
+				Identifiers.Add(SingleId);
+			}
+			const TArray<TSharedPtr<FJsonValue>>* MultiArr = nullptr;
+			if (Params->TryGetArrayField(TEXT("actor_identifiers"), MultiArr) && MultiArr != nullptr)
+			{
+				for (const TSharedPtr<FJsonValue>& Val : *MultiArr)
+				{
+					if (Val.IsValid() && Val->Type == EJson::String && !Val->AsString().IsEmpty())
+					{
+						Identifiers.AddUnique(Val->AsString());
+					}
+				}
+			}
+			if (Identifiers.Num() == 0)
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("Provide actor_identifier or actor_identifiers."));
+			}
+
+			bool bIgnoreMissing = false;
+			Params->TryGetBoolField(TEXT("ignore_missing"), bIgnoreMissing);
+
+			TArray<AActor*> ToDelete;
+			TArray<FString> Warnings;
+			for (const FString& Id : Identifiers)
+			{
+				FString ResolveErr;
+				AActor* Actor = ResolveUniqueActor(World, Id, ResolveErr);
+				if (Actor == nullptr)
+				{
+					if (bIgnoreMissing)
+					{
+						Warnings.Add(ResolveErr);
+						continue;
+					}
+					return FAgentBridgeResult::Fail(TEXT("ACTOR_NOT_FOUND"), ResolveErr);
+				}
+				ToDelete.AddUnique(Actor);
+			}
+
+			TArray<TSharedPtr<FJsonValue>> DeletedArr;
+			if (ToDelete.Num() > 0)
+			{
+				const FScopedTransaction Transaction(FText::FromString(FString::Printf(TEXT("AgentBridge: Delete %d Actor(s)"), ToDelete.Num())));
+				World->PersistentLevel->Modify();
+				for (AActor* Actor : ToDelete)
+				{
+					const FString Label = Actor->GetActorLabel();
+					const FString Name = Actor->GetName();
+					if (GEditor != nullptr && Actor->IsSelected())
+					{
+						GEditor->SelectActor(Actor, false, false, true);
+					}
+					if (World->EditorDestroyActor(Actor, true))
+					{
+						DeletedArr.Add(MakeShared<FJsonValueString>(Label.IsEmpty() ? Name : Label));
+					}
+					else
+					{
+						Warnings.Add(FString::Printf(TEXT("EditorDestroyActor returned false for %s"), *Name));
+					}
+				}
+				World->MarkPackageDirty();
+				if (GEditor != nullptr)
+				{
+					GEditor->RedrawLevelEditingViewports();
+				}
+			}
+
+			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+			Data->SetNumberField(TEXT("deleted_count"), DeletedArr.Num());
+			Data->SetArrayField(TEXT("deleted"), DeletedArr);
+			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("delete_actor"));
+			Res.Warnings = MoveTemp(Warnings);
+			return Res;
+		}
 	} // namespace Internal
 
 	void RegisterTools(FAgentBridgeRegistry& Registry)
@@ -516,7 +637,7 @@ namespace AgentBridgeLevelTools
 				TEXT("Spawn a concrete AActor subclass in the active editor world inside an undoable FScopedTransaction."),
 				EAgentBridgePermission::Write,
 				EAgentBridgeContext::EditorOnly,
-				TEXT("{\"type\":\"object\",\"required\":[\"class_path\"],\"properties\":{\"class_path\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"scale\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"properties\":{\"type\":\"object\"}}}")
+				TEXT("{\"type\":\"object\",\"required\":[\"class_path\"],\"properties\":{\"class_path\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"scale\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"properties\":{\"type\":\"object\"},\"component\":{\"type\":\"string\"},\"component_properties\":{\"type\":\"object\"}}}")
 			},
 			&Internal::HandleSpawnActor));
 
@@ -530,5 +651,16 @@ namespace AgentBridgeLevelTools
 				TEXT("{\"type\":\"object\",\"required\":[\"actor_identifier\"],\"properties\":{\"actor_identifier\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"},\"location\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"rotation\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"scale\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}},\"label\":{\"type\":\"string\"},\"add_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"remove_tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"properties\":{\"type\":\"object\"}}}")
 			},
 			&Internal::HandlePatchActor));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("level.delete_actor")),
+				TEXT("level"),
+				TEXT("Delete one or more uniquely matched actors in the active editor world inside an undoable FScopedTransaction."),
+				EAgentBridgePermission::Write,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"properties\":{\"actor_identifier\":{\"type\":\"string\"},\"actor_identifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ignore_missing\":{\"type\":\"boolean\",\"default\":false}}}")
+			},
+			&Internal::HandleDeleteActor));
 	}
 }

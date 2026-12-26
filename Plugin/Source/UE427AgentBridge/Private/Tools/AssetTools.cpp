@@ -21,6 +21,7 @@
 #include "Kismet2/CompilerResultsLog.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -389,6 +390,128 @@ namespace AgentBridgeAssetTools
 			Data->SetArrayField(TEXT("changed_fields"), ChangedArr);
 
 			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("create_data_asset"));
+			Res.Warnings = MoveTemp(Warnings);
+			return Res;
+		}
+
+		static FAgentBridgeResult HandleCreateMaterialInstance(const TSharedRef<FJsonObject>& Params)
+		{
+			FString ParentPath;
+			FString AssetPath;
+			if (!Params->TryGetStringField(TEXT("parent_material"), ParentPath) || !Params->TryGetStringField(TEXT("asset_path"), AssetPath))
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_ARG"), TEXT("parent_material and asset_path are required."));
+			}
+
+			FString LoadErr;
+			UMaterialInterface* ParentMat = Cast<UMaterialInterface>(AgentBridgeJsonUtils::LoadAssetOrObject(ParentPath, LoadErr));
+			if (ParentMat == nullptr)
+			{
+				return FAgentBridgeResult::Fail(TEXT("PARENT_NOT_FOUND"), LoadErr.IsEmpty() ? TEXT("parent_material must resolve to a UMaterialInterface.") : LoadErr);
+			}
+
+			const FString PackageName = FPackageName::ObjectPathToPackageName(AssetPath);
+			const FString AssetName = FPackageName::GetLongPackageAssetName(PackageName);
+			if (!FPackageName::IsValidLongPackageName(PackageName) || AssetName.IsEmpty())
+			{
+				return FAgentBridgeResult::Fail(TEXT("INVALID_PATH"), FString::Printf(TEXT("Invalid package path: %s"), *AssetPath));
+			}
+
+			bool bSave = false;
+			Params->TryGetBoolField(TEXT("save"), bSave);
+			bool bReuseIfExists = false;
+			Params->TryGetBoolField(TEXT("reuse_if_exists"), bReuseIfExists);
+
+			const FString FullObjectPath = FString::Printf(TEXT("%s.%s"), *PackageName, *AssetName);
+			UMaterialInstanceConstant* MIC = Cast<UMaterialInstanceConstant>(StaticLoadObject(UMaterialInstanceConstant::StaticClass(), nullptr, *FullObjectPath));
+			if (MIC != nullptr && !bReuseIfExists)
+			{
+				return FAgentBridgeResult::Fail(TEXT("ASSET_EXISTS"), FString::Printf(TEXT("MaterialInstance already exists: %s"), *FullObjectPath));
+			}
+
+			TArray<FString> ChangedFields;
+			TArray<FString> Warnings;
+			const bool bCreatedNew = (MIC == nullptr);
+			{
+				const FScopedTransaction Transaction(FText::FromString(FString::Printf(TEXT("AgentBridge: Create MaterialInstance %s"), *AssetName)));
+				if (bCreatedNew)
+				{
+					UPackage* Package = CreatePackage(*PackageName);
+					if (Package == nullptr)
+					{
+						return FAgentBridgeResult::Fail(TEXT("CREATE_PACKAGE_FAILED"), FString::Printf(TEXT("Failed to create package: %s"), *PackageName));
+					}
+					MIC = NewObject<UMaterialInstanceConstant>(Package, UMaterialInstanceConstant::StaticClass(), FName(*AssetName), RF_Public | RF_Standalone | RF_Transactional);
+					if (MIC == nullptr)
+					{
+						return FAgentBridgeResult::Fail(TEXT("CREATE_ASSET_FAILED"), TEXT("NewObject<UMaterialInstanceConstant> returned null."));
+					}
+				}
+				else
+				{
+					MIC->Modify();
+				}
+
+				MIC->SetParentEditorOnly(ParentMat);
+
+				TSharedRef<FJsonObject> ParamPatch = MakeShared<FJsonObject>();
+				const TSharedPtr<FJsonObject>* ObjPtr = nullptr;
+				if (Params->TryGetObjectField(TEXT("scalar_parameters"), ObjPtr) && ObjPtr != nullptr && ObjPtr->IsValid())
+				{
+					ParamPatch->SetObjectField(TEXT("scalar_parameters"), *ObjPtr);
+				}
+				if (Params->TryGetObjectField(TEXT("vector_parameters"), ObjPtr) && ObjPtr != nullptr && ObjPtr->IsValid())
+				{
+					ParamPatch->SetObjectField(TEXT("vector_parameters"), *ObjPtr);
+				}
+				if (Params->TryGetObjectField(TEXT("texture_parameters"), ObjPtr) && ObjPtr != nullptr && ObjPtr->IsValid())
+				{
+					ParamPatch->SetObjectField(TEXT("texture_parameters"), *ObjPtr);
+				}
+
+				if (ParamPatch->Values.Num() > 0)
+				{
+					FString PatchErr;
+					if (!AgentBridgeJsonUtils::PatchObjectProperties(MIC, ParamPatch, ChangedFields, Warnings, PatchErr))
+					{
+						return FAgentBridgeResult::Fail(TEXT("PATCH_FAILED"), PatchErr);
+					}
+				}
+				else
+				{
+					MIC->PostEditChange();
+				}
+
+				if (bCreatedNew)
+				{
+					FAssetRegistryModule::AssetCreated(MIC);
+				}
+				MIC->MarkPackageDirty();
+			}
+
+			FString SavedFile;
+			bool bSavedOk = false;
+			if (bSave)
+			{
+				FString SaveErr;
+				bSavedOk = AgentBridgeJsonUtils::SavePackageToDisk(MIC->GetOutermost(), SavedFile, SaveErr);
+				if (!bSavedOk)
+				{
+					return FAgentBridgeResult::Fail(TEXT("SAVE_FAILED"), SaveErr);
+				}
+			}
+
+			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+			Data->SetStringField(TEXT("asset_path"), MIC->GetPathName());
+			Data->SetStringField(TEXT("parent"), ParentMat->GetPathName());
+			Data->SetBoolField(TEXT("created"), bCreatedNew);
+			Data->SetBoolField(TEXT("saved"), bSavedOk);
+			if (!SavedFile.IsEmpty())
+			{
+				Data->SetStringField(TEXT("saved_file"), SavedFile);
+			}
+			Data->SetObjectField(TEXT("material_parameters"), AgentBridgeJsonUtils::ExportMaterialInstanceParameters(MIC));
+			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data, TEXT("create_material_instance"));
 			Res.Warnings = MoveTemp(Warnings);
 			return Res;
 		}
@@ -1016,6 +1139,17 @@ namespace AgentBridgeAssetTools
 				TEXT("{\"type\":\"object\",\"required\":[\"class_path\",\"asset_path\"],\"properties\":{\"class_path\":{\"type\":\"string\"},\"asset_path\":{\"type\":\"string\"},\"properties\":{\"type\":\"object\"},\"save\":{\"type\":\"boolean\",\"default\":false}}}")
 			},
 			&Internal::HandleCreateDataAsset));
+
+		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
+			FAgentBridgeToolSpec{
+				FName(TEXT("asset.create_material_instance")),
+				TEXT("asset"),
+				TEXT("Create (or update with reuse_if_exists=true) a UMaterialInstanceConstant from parent_material with scalar/vector/texture parameters inside an undoable transaction."),
+				EAgentBridgePermission::Write,
+				EAgentBridgeContext::EditorOnly,
+				TEXT("{\"type\":\"object\",\"required\":[\"parent_material\",\"asset_path\"],\"properties\":{\"parent_material\":{\"type\":\"string\"},\"asset_path\":{\"type\":\"string\"},\"scalar_parameters\":{\"type\":\"object\"},\"vector_parameters\":{\"type\":\"object\"},\"texture_parameters\":{\"type\":\"object\"},\"reuse_if_exists\":{\"type\":\"boolean\",\"default\":false},\"save\":{\"type\":\"boolean\",\"default\":false}}}")
+			},
+			&Internal::HandleCreateMaterialInstance));
 
 		Registry.RegisterTool(MakeShared<FFunctionalAgentBridgeTool>(
 			FAgentBridgeToolSpec{

@@ -312,6 +312,23 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "bridge_name": "asset.create_material_instance",
+        "description": "Create or update a UMaterialInstanceConstant from parent_material with scalar/vector/texture parameters (supports Ctrl+Z; save=false by default).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["parent_material", "asset_path"],
+            "properties": {
+                "parent_material": {"type": "string"},
+                "asset_path": {"type": "string"},
+                "scalar_parameters": {"type": "object"},
+                "vector_parameters": {"type": "object"},
+                "texture_parameters": {"type": "object"},
+                "reuse_if_exists": {"type": "boolean", "default": False},
+                "save": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "bridge_name": "asset.patch_properties",
         "description": "Patch selected properties (including Blueprint sub-components, FRuntimeFloatCurve keys, DataTable rows, and MIC parameters) with FScopedTransaction.",
         "inputSchema": {
@@ -396,6 +413,20 @@ STATIC_ONLINE_TOOLS: list[dict[str, Any]] = [
                 "scale": {"type": "array", "items": {"type": "number"}},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "properties": {"type": "object"},
+                "component": {"type": "string"},
+                "component_properties": {"type": "object"},
+            },
+        },
+    },
+    {
+        "bridge_name": "level.delete_actor",
+        "description": "Delete one or more uniquely matched actors in the active editor world inside an undoable FScopedTransaction.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actor_identifier": {"type": "string"},
+                "actor_identifiers": {"type": "array", "items": {"type": "string"}},
+                "ignore_missing": {"type": "boolean", "default": False},
             },
         },
     },

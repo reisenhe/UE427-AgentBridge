@@ -61,6 +61,10 @@ class EditorBridgeClient:
                 text = resp.read().decode("utf-8", errors="replace")
                 return json.loads(text) if text.strip() else {"ok": True, "data": {}}
         except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry_on_conn_error and require_auth:
+                self._cached_session = None
+                if read_active_session(self.project) is not None:
+                    return self._request(method, path, body=body, require_auth=require_auth, retry_on_conn_error=False)
             text = exc.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(text)
