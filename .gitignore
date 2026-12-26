@@ -1,0 +1,32 @@
+# UE427-AgentBridge
+
+# Unreal Engine plugin build artifacts
+Plugin/Binaries/
+Plugin/Intermediate/
+Plugin/Saved/
+**/Binaries/
+**/Intermediate/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local runtime / debug outputs
+Saved/
+Packaged/
+LocalBuilds/
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+*.user
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "UE427 Agent Bridge",
+	"Description": "Project-agnostic localhost HTTP bridge and offline audit commandlet enabling AI agents (MCP/CLI) to inspect, tune, capture, and test Unreal Engine 4.27 projects safely.",
+	"Category": "Developer",
+	"CreatedBy": "UE427-AgentBridge Contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EngineVersion": "4.27.0",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": true,
+	"Modules": [
+		{
+			"Name": "UE427AgentBridge",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}

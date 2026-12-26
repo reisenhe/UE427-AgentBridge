@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ue427-agent-bridge": {
+      "command": "python",
+      "args": [
+        "-m",
+        "mcp_server",
+        "--project",
+        "E:\\Unreal Project\\Touhou-FPS-Series\\TH_FPS\\TH_FPS.uproject"
+      ],
+      "env": {
+        "PYTHONPATH": "E:\\Unreal Project\\Touhou-FPS-Series\\UE427-AgentBridge",
+        "UE427_BRIDGE_MAX_OUTPUT_CHARS": "16000"
+      }
+    }
+  }
+}
