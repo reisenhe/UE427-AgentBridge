@@ -876,6 +876,12 @@ namespace AgentBridgeAssetTools
 			if (bSaveAllDirty)
 			{
 				FEditorFileUtils::GetDirtyContentPackages(PackagesToSave);
+				TArray<UPackage*> DirtyWorlds;
+				FEditorFileUtils::GetDirtyWorldPackages(DirtyWorlds);
+				for (UPackage* WorldPkg : DirtyWorlds)
+				{
+					PackagesToSave.AddUnique(WorldPkg);
+				}
 			}
 			else
 			{
@@ -890,8 +896,16 @@ namespace AgentBridgeAssetTools
 					{
 						continue;
 					}
+					const FString RawPath = Val->AsString();
+					const FString PkgName = RawPath.Contains(TEXT(".")) ? FPackageName::ObjectPathToPackageName(RawPath) : RawPath;
+					if (UPackage* ExistingPkg = FindPackage(nullptr, *PkgName))
+					{
+						PackagesToSave.AddUnique(ExistingPkg);
+						continue;
+					}
+
 					FString LoadErr;
-					UObject* Obj = AgentBridgeJsonUtils::LoadAssetOrObject(Val->AsString(), LoadErr);
+					UObject* Obj = AgentBridgeJsonUtils::LoadAssetOrObject(RawPath, LoadErr);
 					if (Obj == nullptr || Obj->GetOutermost() == nullptr)
 					{
 						return FAgentBridgeResult::Fail(TEXT("ASSET_NOT_FOUND"), LoadErr);
@@ -901,6 +915,7 @@ namespace AgentBridgeAssetTools
 			}
 
 			TArray<TSharedPtr<FJsonValue>> SavedList;
+			TArray<TSharedPtr<FJsonValue>> SavedFiles;
 			TArray<FString> Warnings;
 			for (UPackage* Pkg : PackagesToSave)
 			{
@@ -908,6 +923,7 @@ namespace AgentBridgeAssetTools
 				if (AgentBridgeJsonUtils::SavePackageToDisk(Pkg, SavedFile, SaveErr))
 				{
 					SavedList.Add(MakeShared<FJsonValueString>(Pkg->GetName()));
+					SavedFiles.Add(MakeShared<FJsonValueString>(SavedFile));
 				}
 				else
 				{
@@ -918,6 +934,7 @@ namespace AgentBridgeAssetTools
 			TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
 			Data->SetNumberField(TEXT("saved_count"), SavedList.Num());
 			Data->SetArrayField(TEXT("saved_packages"), SavedList);
+			Data->SetArrayField(TEXT("saved_files"), SavedFiles);
 			FAgentBridgeResult Res = FAgentBridgeResult::Success(Data);
 			Res.Warnings = MoveTemp(Warnings);
 			return Res;
@@ -1166,7 +1183,7 @@ namespace AgentBridgeAssetTools
 			FAgentBridgeToolSpec{
 				FName(TEXT("asset.save")),
 				TEXT("asset"),
-				TEXT("Explicitly save specified asset packages or all dirty content packages to disk."),
+				TEXT("Explicitly save specified asset/map packages or all dirty content and map packages to disk."),
 				EAgentBridgePermission::Write,
 				EAgentBridgeContext::EditorOnly,
 				TEXT("{\"type\":\"object\",\"properties\":{\"asset_paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"save_all_dirty\":{\"type\":\"boolean\",\"default\":false}}}")

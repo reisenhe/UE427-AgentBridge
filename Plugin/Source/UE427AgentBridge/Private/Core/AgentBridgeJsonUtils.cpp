@@ -11,6 +11,8 @@
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/Texture.h"
+#include "Engine/World.h"
+#include "FileHelpers.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
@@ -1253,18 +1255,36 @@ namespace AgentBridgeJsonUtils
 			return false;
 		}
 
+		UWorld* World = UWorld::FindWorldInPackage(Package);
+		const bool bIsMapPackage = (World != nullptr) || Package->ContainsMap();
+		const FString& PackageExt = bIsMapPackage
+			? FPackageName::GetMapPackageExtension()
+			: FPackageName::GetAssetPackageExtension();
+
 		FString PackageFileName;
-		if (!FPackageName::TryConvertLongPackageNameToFilename(Package->GetName(), PackageFileName, FPackageName::GetAssetPackageExtension()))
+		if (!FPackageName::TryConvertLongPackageNameToFilename(Package->GetName(), PackageFileName, PackageExt))
 		{
 			OutError = FString::Printf(TEXT("Failed to resolve filename for package: %s"), *Package->GetName());
 			return false;
 		}
 
-		const bool bSaved = UPackage::SavePackage(Package, nullptr, RF_Public | RF_Standalone, *PackageFileName, GError, nullptr, false, true, SAVE_NoError);
-		if (!bSaved)
+		if (World != nullptr)
 		{
-			OutError = FString::Printf(TEXT("UPackage::SavePackage failed for: %s"), *PackageFileName);
-			return false;
+			// 地图包走 UE 原生 SaveMap，自动处理 PreSaveWorld/PostSaveWorld、关联地图数据及 .umap 扩展名。
+			if (!FEditorFileUtils::SaveMap(World, PackageFileName))
+			{
+				OutError = FString::Printf(TEXT("FEditorFileUtils::SaveMap failed for: %s"), *PackageFileName);
+				return false;
+			}
+		}
+		else
+		{
+			const bool bSaved = UPackage::SavePackage(Package, nullptr, RF_Public | RF_Standalone, *PackageFileName, GError, nullptr, false, true, SAVE_NoError);
+			if (!bSaved)
+			{
+				OutError = FString::Printf(TEXT("UPackage::SavePackage failed for: %s"), *PackageFileName);
+				return false;
+			}
 		}
 
 		OutSavedFilename = FPaths::ConvertRelativePathToFull(PackageFileName);
